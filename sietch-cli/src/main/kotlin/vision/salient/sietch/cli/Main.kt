@@ -21,7 +21,8 @@ fun main(args: Array<String>) {
             ListCommand(),
             VerifyCommand(),
             CatalogCommand(),
-            StatusCommand()
+            StatusCommand(),
+            ObserveCommand()
         )
         .main(args)
 }

@@ -1,0 +1,178 @@
+package vision.salient.sietch.core
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
+import java.security.MessageDigest
+import java.time.Instant
+
+@Serializable
+data class ObservedFile(
+    val relativePath: String,
+    val sha256: String,
+    val size: Long,
+    val fingerprint: String,
+    val verifiedAt: String,
+)
+
+@Serializable
+data class RootObservation(
+    val originId: String,
+    val rootId: String,
+    val revision: Long,
+    val observedAt: String,
+    val files: List<ObservedFile>,
+)
+
+/**
+ * [resolveRoot] must independently resolve and validate the enrolled volume/root on every call.
+ * [state] is an operator-private directory outside the observed tree.
+ */
+fun observeRoot(originId: String, rootId: String, state: Path, resolveRoot: () -> Path): RootObservation {
+    Files.createDirectories(state)
+    return FileChannel.open(state.resolve("scan.lock"), CREATE, WRITE).use { channel ->
+        val lock = channel.tryLock() ?: throw IOException("A scan is already running")
+        lock.use {
+            val current = state.resolve("observation.json")
+            try {
+                val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null
+                    else Json.decodeFromString<RootObservation>(Files.readString(current))
+                require(previous == null || previous.originId == originId && previous.rootId == rootId)
+                val observation = collectObservation(originId, rootId, previous, resolveRoot)
+                replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
+                observation
+            } catch (failure: Exception) {
+                try {
+                    replaceObservation(state.resolve("scan-failed"), Instant.now().toString())
+                } catch (recordFailure: Exception) {
+                    failure.addSuppressed(recordFailure)
+                }
+                throw failure
+            }
+        }
+    }
+}
+
+private fun collectObservation(
+    originId: String,
+    rootId: String,
+    previous: RootObservation?,
+    resolveRoot: () -> Path,
+): RootObservation {
+    val started = Instant.now()
+    val root = resolveRoot()
+    val rootAttributes = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    require(rootAttributes.isDirectory && rootAttributes.fileKey() != null)
+    val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
+    val previousFiles = previous?.files.orEmpty().associateBy(ObservedFile::relativePath)
+    val files = mutableListOf<ObservedFile>()
+    val rules = SietchIgnoreChain.create()
+    val directoryRules = mutableMapOf<Path, SietchIgnore>()
+    val directories = mutableMapOf<Path, String>()
+
+    Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+        override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+            checkInterrupted()
+            if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
+            if (Files.getAttribute(dir, "unix:dev", NOFOLLOW_LINKS) != device)
+                throw IOException("Nested mount prevents complete enumeration")
+
+            directories[dir] = changeIndicators(dir).first
+            val ignoreFile = dir.resolve(".sietchignore")
+            if (!Files.notExists(ignoreFile, NOFOLLOW_LINKS)) {
+                val before = changeIndicators(ignoreFile)
+                val parsed = SietchIgnore.parse(Files.newInputStream(ignoreFile, NOFOLLOW_LINKS)
+                    .bufferedReader().use { it.readLines() })
+                if (before != changeIndicators(ignoreFile)) throw IOException("Ignore rules changed during scan")
+                directoryRules[dir] = parsed
+                rules.push(parsed)
+            }
+            return FileVisitResult.CONTINUE
+        }
+
+        override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+            if (exc != null) throw exc
+            directoryRules.remove(dir)?.let(rules::pop)
+            return FileVisitResult.CONTINUE
+        }
+
+        override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+            checkInterrupted()
+            val relative = root.relativize(file)
+            if (!attrs.isRegularFile || file.fileName.toString() == ".sietchignore" ||
+                rules.isIgnored(relative) || Files.getAttribute(file, "unix:dev", NOFOLLOW_LINKS) != device
+            ) return FileVisitResult.CONTINUE
+
+            val path = relative.toString()
+            val (fingerprint, size) = changeIndicators(file)
+            val cached = previousFiles[path]?.takeIf { it.fingerprint == fingerprint && it.size == size }
+            files += cached ?: ObservedFile(path, hashObservedFile(file), size, fingerprint, Instant.now().toString())
+            if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
+            return FileVisitResult.CONTINUE
+        }
+    })
+
+    for ((directory, indicators) in directories) {
+        checkInterrupted()
+        if (changeIndicators(directory).first != indicators) throw IOException("Directory changed during scan")
+    }
+    if (resolveRoot() != root ||
+        Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootAttributes.fileKey()
+    ) throw IOException("Root identity changed during scan")
+
+    return RootObservation(
+        originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
+        files.sortedBy(ObservedFile::relativePath),
+    )
+}
+
+private fun hashObservedFile(file: Path): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            checkInterrupted()
+            val count = input.read(buffer)
+            if (count < 0) break
+            digest.update(buffer, 0, count)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** Reuse requires matching device, inode, ctime, mtime and size at the same relative name. */
+private fun changeIndicators(path: Path): Pair<String, Long> {
+    val attrs = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile,isDirectory", NOFOLLOW_LINKS)
+    if (attrs["isRegularFile"] != true && attrs["isDirectory"] != true)
+        throw IOException("Unsupported file type")
+    val ctime = attrs["ctime"] as FileTime
+    val mtime = attrs["lastModifiedTime"] as FileTime
+    return listOf(attrs["dev"], attrs["ino"], ctime, mtime).joinToString(":") to (attrs["size"] as Long)
+}
+
+private fun checkInterrupted() {
+    if (Thread.currentThread().isInterrupted) throw IOException("Scan interrupted")
+}
+
+private fun replaceObservation(target: Path, contents: String) {
+    val stage = Files.createTempFile(target.parent, "observation-", ".tmp")
+    try {
+        Files.writeString(stage, contents)
+        FileChannel.open(stage, WRITE).use { it.force(true) }
+        Files.move(stage, target, ATOMIC_MOVE, REPLACE_EXISTING)
+    } finally {
+        Files.deleteIfExists(stage)
+    }
+}
