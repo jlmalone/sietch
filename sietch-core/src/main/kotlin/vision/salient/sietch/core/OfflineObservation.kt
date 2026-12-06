@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.FileVisitResult
+import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
@@ -17,6 +18,9 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.Timer
+import java.util.TimerTask
+import java.util.concurrent.TimeUnit
 
 @Serializable
 data class ObservedFile(
@@ -70,6 +74,7 @@ private fun collectObservation(
     rootId: String,
     previous: RootObservation?,
     resolveRoot: () -> Path,
+    nativeWalk: Boolean = false,
 ): RootObservation {
     val started = Instant.now()
     val root = resolveRoot()
@@ -82,7 +87,7 @@ private fun collectObservation(
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
     val directories = mutableMapOf<Path, String>()
 
-    Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+    val visitor = object : SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
             checkInterrupted()
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
@@ -122,7 +127,15 @@ private fun collectObservation(
             if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
             return FileVisitResult.CONTINUE
         }
-    })
+    }
+    try {
+        if (nativeWalk) walkNative(root, visitor) else Files.walkFileTree(root, visitor)
+    } catch (failure: FileSystemException) {
+        if (nativeWalk || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
+            throw failure
+        // macOS NTFS can reject Java's directory stream while native find can enumerate it.
+        return collectObservation(originId, rootId, previous, resolveRoot, nativeWalk = true)
+    }
 
     for ((directory, indicators) in directories) {
         checkInterrupted()
@@ -136,6 +149,42 @@ private fun collectObservation(
         originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
         files.sortedBy(ObservedFile::relativePath),
     )
+}
+
+private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>) {
+    checkInterrupted()
+    val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    if (!attrs.isDirectory) {
+        visitor.visitFile(path, attrs)
+        return
+    }
+    if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
+    val process = ProcessBuilder(
+        "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
+    ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    val timer = Timer(true)
+    timer.schedule(object : TimerTask() {
+        override fun run() { process.destroyForcibly() }
+    }, 20_000)
+    val limit = 8 * 1024 * 1024
+    val names = try {
+        val bytes = process.inputStream.use { it.readNBytes(limit + 1) }
+        if (bytes.size > limit || !process.waitFor(2, TimeUnit.SECONDS) || process.exitValue() != 0)
+            throw IOException("Native directory enumeration did not complete")
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    } finally {
+        timer.cancel()
+        if (process.isAlive) process.destroyForcibly()
+    }
+    if (names.isNotEmpty()) {
+        if (!names.endsWith('\u0000')) throw IOException("Incomplete native directory listing")
+        for (name in names.dropLast(1).split('\u0000')) {
+            val child = Path.of(name)
+            if (child.parent != path) throw IOException("Native directory entry escaped its parent")
+            walkNative(child, visitor)
+        }
+    }
+    visitor.postVisitDirectory(path, null)
 }
 
 private fun hashObservedFile(file: Path): String {
