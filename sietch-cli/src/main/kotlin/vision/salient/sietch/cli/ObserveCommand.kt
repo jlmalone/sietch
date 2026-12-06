@@ -2,8 +2,12 @@ package vision.salient.sietch.cli
 
 import com.github.ajalt.clikt.core.CliktCommand
 import com.github.ajalt.clikt.parameters.arguments.argument
+import com.github.ajalt.clikt.parameters.options.default
+import com.github.ajalt.clikt.parameters.options.option
+import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.observeRoot
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -23,6 +27,9 @@ private data class Enrollment(
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled macOS root") {
     private val enrollmentFile by argument("enrollment-file")
+    private val maxSeconds by option("--max-seconds", help = "Time budget for enumerating and hashing").long().default(120L)
+    private val maxEntries by option("--max-entries", help = "Maximum filesystem entries examined").long().default(20_000L)
+    private val maxHashBytes by option("--max-hash-bytes", help = "Maximum source bytes hashed").long().default(2_147_483_648L)
 
     override fun run() {
         val file = Path.of(enrollmentFile).toAbsolutePath()
@@ -39,7 +46,14 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
-        val observation = observeRoot(enrollment.originId, enrollment.rootId, state) {
+        val observation = observeRoot(
+            enrollment.originId, enrollment.rootId, state,
+            ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
+            { metrics ->
+                echo("Scan directories=${metrics.directories} entries=${metrics.entries} " +
+                    "bytesHashed=${metrics.bytesHashed} elapsedMs=${metrics.elapsedMillis}", err = true)
+            },
+        ) {
             val root = resolveEnrolledRoot(enrollment, relative)
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
             root

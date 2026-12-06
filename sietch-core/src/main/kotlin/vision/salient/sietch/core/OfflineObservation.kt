@@ -40,11 +40,64 @@ data class RootObservation(
     val files: List<ObservedFile>,
 )
 
+data class ObservationLimits(val seconds: Long, val entries: Long, val bytesHashed: Long) {
+    init {
+        require(seconds in 1..3600 && entries > 0 && bytesHashed >= 0)
+    }
+}
+
+data class ObservationMetrics(val directories: Long, val entries: Long, val bytesHashed: Long, val elapsedMillis: Long)
+
+private class ObservationWork(private val limits: ObservationLimits?) {
+    private val started = System.nanoTime()
+    private var directories = 0L
+    private var entries = 0L
+    private var bytesHashed = 0L
+
+    fun check() {
+        if (Thread.currentThread().isInterrupted) throw IOException("Scan interrupted")
+        if (limits != null && System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(limits.seconds)) {
+            throw IOException("Scan time budget exhausted")
+        }
+    }
+
+    fun entry(directory: Boolean) {
+        check()
+        if (limits != null && entries >= limits.entries) throw IOException("Scan entry budget exhausted")
+        entries++
+        if (directory) directories++
+    }
+
+    fun bytesAvailable(size: Long) {
+        check()
+        if (limits != null && size > limits.bytesHashed - bytesHashed)
+            throw IOException("Scan hash budget exhausted")
+    }
+
+    fun hashAllowance(bufferSize: Int): Int =
+        minOf(bufferSize.toLong(), (limits?.bytesHashed ?: Long.MAX_VALUE) - bytesHashed).toInt()
+
+    fun hashed(count: Int) { bytesHashed = Math.addExact(bytesHashed, count.toLong()) }
+
+    fun metrics() = ObservationMetrics(directories, entries, bytesHashed, (System.nanoTime() - started) / 1_000_000)
+}
+
 /**
  * [resolveRoot] must independently resolve and validate the enrolled volume/root on every call.
  * [state] is an operator-private directory outside the observed tree.
  */
-fun observeRoot(originId: String, rootId: String, state: Path, resolveRoot: () -> Path): RootObservation {
+fun observeRoot(originId: String, rootId: String, state: Path, resolveRoot: () -> Path): RootObservation =
+    observeRoot(originId, rootId, state, null, {}, resolveRoot)
+
+fun observeRoot(
+    originId: String,
+    rootId: String,
+    state: Path,
+    limits: ObservationLimits?,
+    onMetrics: (ObservationMetrics) -> Unit,
+    resolveRoot: () -> Path,
+): RootObservation {
+    val work = ObservationWork(limits)
     Files.createDirectories(state)
     return FileChannel.open(state.resolve("scan.lock"), CREATE, WRITE).use { channel ->
         val lock = channel.tryLock() ?: throw IOException("A scan is already running")
@@ -54,7 +107,7 @@ fun observeRoot(originId: String, rootId: String, state: Path, resolveRoot: () -
                 val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null
                     else Json.decodeFromString<RootObservation>(Files.readString(current))
                 require(previous == null || previous.originId == originId && previous.rootId == rootId)
-                val observation = collectObservation(originId, rootId, previous, resolveRoot)
+                val observation = collectObservation(originId, rootId, previous, resolveRoot, work)
                 replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
                 observation
             } catch (failure: Exception) {
@@ -64,6 +117,8 @@ fun observeRoot(originId: String, rootId: String, state: Path, resolveRoot: () -
                     failure.addSuppressed(recordFailure)
                 }
                 throw failure
+            } finally {
+                onMetrics(work.metrics())
             }
         }
     }
@@ -74,6 +129,7 @@ private fun collectObservation(
     rootId: String,
     previous: RootObservation?,
     resolveRoot: () -> Path,
+    work: ObservationWork,
     nativeWalk: Boolean = false,
 ): RootObservation {
     val started = Instant.now()
@@ -89,7 +145,7 @@ private fun collectObservation(
 
     val visitor = object : SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-            checkInterrupted()
+            work.entry(directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
             if (Files.getAttribute(dir, "unix:dev", NOFOLLOW_LINKS) != device)
                 throw IOException("Nested mount prevents complete enumeration")
@@ -114,7 +170,7 @@ private fun collectObservation(
         }
 
         override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-            checkInterrupted()
+            work.entry(directory = false)
             val relative = root.relativize(file)
             if (!attrs.isRegularFile || file.fileName.toString() == ".sietchignore" ||
                 rules.isIgnored(relative) || Files.getAttribute(file, "unix:dev", NOFOLLOW_LINKS) != device
@@ -123,36 +179,37 @@ private fun collectObservation(
             val path = relative.toString()
             val (fingerprint, size) = changeIndicators(file)
             val cached = previousFiles[path]?.takeIf { it.fingerprint == fingerprint && it.size == size }
-            files += cached ?: ObservedFile(path, hashObservedFile(file), size, fingerprint, Instant.now().toString())
+            files += cached ?: ObservedFile(path, hashObservedFile(file, size, work), size, fingerprint, Instant.now().toString())
             if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
             return FileVisitResult.CONTINUE
         }
     }
     try {
-        if (nativeWalk) walkNative(root, visitor) else Files.walkFileTree(root, visitor)
+        if (nativeWalk) walkNative(root, visitor, work) else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
         if (nativeWalk || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
         // macOS NTFS can reject Java's directory stream while native find can enumerate it.
-        return collectObservation(originId, rootId, previous, resolveRoot, nativeWalk = true)
+        return collectObservation(originId, rootId, previous, resolveRoot, work, nativeWalk = true)
     }
 
     for ((directory, indicators) in directories) {
-        checkInterrupted()
+        work.check()
         if (changeIndicators(directory).first != indicators) throw IOException("Directory changed during scan")
     }
     if (resolveRoot() != root ||
         Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootAttributes.fileKey()
     ) throw IOException("Root identity changed during scan")
 
+    work.check()
     return RootObservation(
         originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
         files.sortedBy(ObservedFile::relativePath),
     )
 }
 
-private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>) {
-    checkInterrupted()
+private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork) {
+    work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     if (!attrs.isDirectory) {
         visitor.visitFile(path, attrs)
@@ -181,21 +238,25 @@ private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>) {
         for (name in names.dropLast(1).split('\u0000')) {
             val child = Path.of(name)
             if (child.parent != path) throw IOException("Native directory entry escaped its parent")
-            walkNative(child, visitor)
+            walkNative(child, visitor, work)
         }
     }
     visitor.postVisitDirectory(path, null)
 }
 
-private fun hashObservedFile(file: Path): String {
+private fun hashObservedFile(file: Path, size: Long, work: ObservationWork): String {
     val digest = MessageDigest.getInstance("SHA-256")
+    work.bytesAvailable(size)
     Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
         val buffer = ByteArray(64 * 1024)
-        while (true) {
-            checkInterrupted()
-            val count = input.read(buffer)
-            if (count < 0) break
+        var remaining = size
+        while (remaining > 0) {
+            work.check()
+            val count = input.read(buffer, 0, minOf(remaining, work.hashAllowance(buffer.size).toLong()).toInt())
+            if (count < 0) throw IOException("File shortened during hashing")
+            work.hashed(count)
             digest.update(buffer, 0, count)
+            remaining -= count
         }
     }
     return digest.digest().joinToString("") { "%02x".format(it) }
@@ -209,10 +270,6 @@ private fun changeIndicators(path: Path): Pair<String, Long> {
     val ctime = attrs["ctime"] as FileTime
     val mtime = attrs["lastModifiedTime"] as FileTime
     return listOf(attrs["dev"], attrs["ino"], ctime, mtime).joinToString(":") to (attrs["size"] as Long)
-}
-
-private fun checkInterrupted() {
-    if (Thread.currentThread().isInterrupted) throw IOException("Scan interrupted")
 }
 
 private fun replaceObservation(target: Path, contents: String) {
