@@ -1,6 +1,7 @@
 package vision.salient.sietch.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -47,6 +48,40 @@ data class ObservationLimits(val seconds: Long, val entries: Long, val bytesHash
 }
 
 data class ObservationMetrics(val directories: Long, val entries: Long, val bytesHashed: Long, val elapsedMillis: Long)
+
+private class ObservationCheckpoint(private val path: Path) {
+    private val files = linkedMapOf<String, ObservedFile>()
+    private var pending = 0
+
+    init {
+        if (Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) <= MAX_BYTES) {
+            val saved = runCatching { Json.decodeFromString<List<ObservedFile>>(Files.readString(path)) }.getOrNull()
+            saved?.takeLast(MAX_ENTRIES)?.forEach { files[it.relativePath] = it }
+        }
+    }
+
+    fun find(path: String): ObservedFile? = files[path]
+
+    fun record(file: ObservedFile) {
+        files.remove(file.relativePath)
+        if (files.size >= MAX_ENTRIES) files.remove(files.keys.first())
+        files[file.relativePath] = file
+        pending++
+        if (pending >= maxOf(32, files.size / 4)) flush()
+    }
+
+    fun flush() {
+        if (pending == 0) return
+        val contents = Json.encodeToString(ListSerializer(ObservedFile.serializer()), files.values.toList())
+        if (contents.toByteArray().size <= MAX_BYTES) replaceObservation(path, contents)
+        pending = 0
+    }
+
+    private companion object {
+        const val MAX_BYTES = 8 * 1024 * 1024
+        const val MAX_ENTRIES = 20_000
+    }
+}
 
 private class ObservationWork(private val limits: ObservationLimits?) {
     private val started = System.nanoTime()
@@ -103,15 +138,19 @@ fun observeRoot(
         val lock = channel.tryLock() ?: throw IOException("A scan is already running")
         lock.use {
             val current = state.resolve("observation.json")
+            val checkpointPath = state.resolve("verified-checkpoint.json")
+            val checkpoint = ObservationCheckpoint(checkpointPath)
             try {
                 val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null
                     else Json.decodeFromString<RootObservation>(Files.readString(current))
                 require(previous == null || previous.originId == originId && previous.rootId == rootId)
-                val observation = collectObservation(originId, rootId, previous, resolveRoot, work)
+                val observation = collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint)
                 replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
+                runCatching { Files.deleteIfExists(checkpointPath) }
                 observation
             } catch (failure: Exception) {
                 try {
+                    checkpoint.flush()
                     replaceObservation(state.resolve("scan-failed"), Instant.now().toString())
                 } catch (recordFailure: Exception) {
                     failure.addSuppressed(recordFailure)
@@ -130,6 +169,7 @@ private fun collectObservation(
     previous: RootObservation?,
     resolveRoot: () -> Path,
     work: ObservationWork,
+    checkpoint: ObservationCheckpoint,
     nativeWalk: Boolean = false,
 ): RootObservation {
     val started = Instant.now()
@@ -178,9 +218,12 @@ private fun collectObservation(
 
             val path = relative.toString()
             val (fingerprint, size) = changeIndicators(file)
-            val cached = previousFiles[path]?.takeIf { it.fingerprint == fingerprint && it.size == size }
-            files += cached ?: ObservedFile(path, hashObservedFile(file, size, work), size, fingerprint, Instant.now().toString())
+            val cached = sequenceOf(previousFiles[path], checkpoint.find(path)).filterNotNull()
+                .firstOrNull { it.fingerprint == fingerprint && it.size == size }
+            val observed = cached ?: ObservedFile(path, hashObservedFile(file, size, work), size, fingerprint, Instant.now().toString())
             if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
+            if (cached == null) checkpoint.record(observed)
+            files += observed
             return FileVisitResult.CONTINUE
         }
     }
@@ -190,7 +233,7 @@ private fun collectObservation(
         if (nativeWalk || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
         // macOS NTFS can reject Java's directory stream while native find can enumerate it.
-        return collectObservation(originId, rootId, previous, resolveRoot, work, nativeWalk = true)
+        return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, nativeWalk = true)
     }
 
     for ((directory, indicators) in directories) {
