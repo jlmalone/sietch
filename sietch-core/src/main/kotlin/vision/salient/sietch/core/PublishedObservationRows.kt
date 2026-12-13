@@ -15,9 +15,13 @@ class PublishedObservationRows private constructor(
     private val table: String,
     val summary: ObservationSummary,
 ) : AutoCloseable {
-    fun files(): Sequence<ObservedFile> = sequence {
-        var after = ByteArray(0)
-        var seen = 0
+    fun files(): Sequence<ObservedFile> = filesAfter(null, 0)
+
+    /** Resume a sorted read with the completed row count from the same observation. */
+    fun filesAfter(path: String?, completedRows: Int): Sequence<ObservedFile> = sequence {
+        require(completedRows in 0..summary.fileCount && (completedRows == 0) == (path == null))
+        var after = path?.toByteArray(Charsets.UTF_16BE) ?: ByteArray(0)
+        var seen = completedRows
         while (true) {
             val page = connection.prepareStatement("""
                 SELECT sort_key, observation FROM $table WHERE sort_key > ? ORDER BY sort_key LIMIT 128
