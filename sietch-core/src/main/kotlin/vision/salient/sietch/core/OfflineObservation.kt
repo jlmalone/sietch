@@ -1412,7 +1412,7 @@ private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: Observati
         if (linuxMountScope(path) != mountScope) return null
         val currentStore = Files.getFileStore(path)
         if (currentStore.type() != "btrfs" || !currentStore.isReadOnly) return null
-        "$snapshot/$mountScope"
+        "$snapshot/$mountScope/stub-check-v1"
     } catch (_: IOException) {
         null
     } catch (_: IllegalArgumentException) {
