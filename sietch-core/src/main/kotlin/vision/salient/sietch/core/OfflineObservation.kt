@@ -1246,6 +1246,7 @@ private fun <T : Any> observeRootResult(
             }
             enumeration.use checkpointUse@ {
                 try {
+                    enumeration?.trimCompletedListingSpools(work::check)
                     enumeration?.reapUnreferencedListingSpools(work::check)
                     Files.newDirectoryStream(state, "directory-listing-*.tmp").use { abandoned ->
                         for (path in abandoned) {

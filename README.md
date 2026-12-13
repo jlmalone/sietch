@@ -131,7 +131,9 @@ multiple directories within a shared 64 MiB limit per enrolled root by
 default. Set `maxListingSpoolBytes` in the enrollment to raise each of the
 temporary and retained spool allowances, up to 536870912 bytes (512 MiB).
 Those two allowances can be in use together. The SQLite listing cache has
-its own 64 MiB limit. The capture still has to finish within a scan cycle.
+its own 64 MiB limit. If the allowance is reduced, Sietch drops excess
+retained listings and re-enumerates any directory whose saved cursor lost
+its listing. The capture still has to finish within a scan cycle.
 New captures store basenames under the listed directory, so deep paths
 consume fewer bytes. Existing absolute-path captures remain readable.
 If initial capture runs out of time, the next matching traversal gives

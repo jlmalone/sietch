@@ -937,6 +937,16 @@ internal class EnumerationCheckpoint(
         }
     }
 
+    fun trimCompletedListingSpools(check: () -> Unit) {
+        var remaining = completedSpoolLimit
+        // Prefer parent listings, whose loss can also rewind nested cursors.
+        for (spool in completedSpools().sortedBy { it.path }) {
+            check()
+            if (spool.bytes in 1..remaining) remaining -= spool.bytes
+            else discardCompletedSpool(spool.path)
+        }
+    }
+
     private fun discardCompletedSpool(path: String) {
         val owned = completedSpools(path)
         if (owned.isEmpty()) return
