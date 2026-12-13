@@ -73,7 +73,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
     val requiresExactDirectorySizeAtEnd: Boolean
-        get() = isSquashfs || this == LINUX_HFS_X64 || this == LINUX_HFS_ARM64
+        get() = isSquashfs || this == LINUX_HFS_X64 || this == LINUX_HFS_ARM64 ||
+            this == LINUX_HFSPLUS_X64 || this == LINUX_HFSPLUS_ARM64
     val isNilfs2: Boolean get() = this == LINUX_NILFS2_X64 || this == LINUX_NILFS2_ARM64
     val requiresPageBoundaryProbe: Boolean get() = isNilfs2 || this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
     val requiresDirectorySizeAtEnd: Boolean

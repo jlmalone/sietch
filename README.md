@@ -215,6 +215,9 @@ Read-only Linux ext2, FAT, HFS+ and NTFS3 mounts with unique mount IDs can also 
 native directory paging. Writable mounts of those filesystems use portable
 enumeration. These cursors resume the listing. Final live validation still
 has to complete in one cycle.
+On Linux HFS+, an empty page confirms completion only when the held
+directory cursor reaches the kernel's catalog entry count, including dot
+entries and the private catalog entry when present.
 [Linux ext2 directory iteration](https://github.com/torvalds/linux/blob/master/fs/ext2/dir.c)
 [Linux HFS+ directory iteration](https://github.com/torvalds/linux/blob/master/fs/hfsplus/dir.c)
 
