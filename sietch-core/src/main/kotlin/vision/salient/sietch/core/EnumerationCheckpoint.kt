@@ -510,20 +510,25 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
 
-    fun omittedPublishedPaths(identity: String?, check: () -> Unit): Sequence<String> = sequence {
-        if (!hasPublishedRows(identity)) return@sequence
+    fun visitOmittedPublishedPaths(identity: String?, check: () -> Unit, visit: (String) -> String?) {
+        if (!hasPublishedRows(identity)) return
         val published = outputTable(requireNotNull(publishedSlot).first)
-        var after: ByteArray? = null
+        var lowerBound: ByteArray? = null
+        var inclusive = false
         while (true) {
             check()
-            val filter = if (after == null) "" else "WHERE old.sort_key>?"
+            val filter = when {
+                lowerBound == null -> ""
+                inclusive -> "WHERE old.sort_key>=?"
+                else -> "WHERE old.sort_key>?"
+            }
             val page = connection.prepareStatement("""
                 SELECT old.sort_key, NOT EXISTS (
                     SELECT 1 FROM $workingTable staged WHERE staged.sort_key=old.sort_key
                 )
                 FROM $published old $filter ORDER BY old.sort_key LIMIT 512
             """.trimIndent()).use { statement ->
-                after?.let { statement.setBytes(1, it) }
+                lowerBound?.let { statement.setBytes(1, it) }
                 statement.executeQuery().use { rows ->
                     buildList {
                         while (rows.next()) add(rows.getBytes(1) to rows.getBoolean(2))
@@ -531,10 +536,17 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 }
             }
             if (page.isEmpty()) break
+            var excludedDirectory: String? = null
             for ((key, omitted) in page) {
-                if (omitted) yield(key.toString(Charsets.UTF_16BE))
+                if (omitted) {
+                    excludedDirectory = visit(key.toString(Charsets.UTF_16BE))
+                    if (excludedDirectory != null) break
+                }
             }
-            after = page.last().first
+            // The BLOB keys are UTF-16BE. '0' is the immediate successor
+            // of '/' and must remain eligible as the next inclusive bound.
+            lowerBound = excludedDirectory?.let { "${it}0".toByteArray(Charsets.UTF_16BE) } ?: page.last().first
+            inclusive = excludedDirectory != null
         }
     }
 

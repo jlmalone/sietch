@@ -882,20 +882,17 @@ private fun requireKnownFilesAccountedFor(
     } catch (_: NoSuchFileException) {
         null
     }
-    var excludedSubtree: Path? = null
-    for (relative in checkpoint.omittedPublishedPaths(pending.baseIdentity, work::check)) {
+    checkpoint.visitOmittedPublishedPaths(pending.baseIdentity, work::check) { relative ->
         work.check()
         val path = publicationPath(root, relative)
         if (path == root) throw IOException("Invalid omitted file path")
-        if (excludedSubtree?.let(path::startsWith) == true) continue
-        excludedSubtree = null
         val parent = requireNotNull(path.parent)
         val rules = SietchIgnoreChain.create()
         var directory = root
         while (true) {
             if (attributes(directory)?.isDirectory != true) {
                 if (directory != root && checkpoint.hasCompleteDirectory(root.relativize(directory.parent).toString())) {
-                    excludedSubtree = directory
+                    return@visitOmittedPublishedPaths root.relativize(directory).toString()
                 }
                 break
             }
@@ -917,12 +914,15 @@ private fun requireKnownFilesAccountedFor(
             }
             val next = directory.resolve(directory.relativize(parent).getName(0))
             if (rules.isIgnored(root.relativize(next), isDirectory = true)) {
-                if (checkpoint.hasCompleteDirectory(relativeDirectory)) excludedSubtree = next
+                if (checkpoint.hasCompleteDirectory(relativeDirectory)) {
+                    return@visitOmittedPublishedPaths root.relativize(next).toString()
+                }
                 break
             }
             directory = next
             work.check()
         }
+        null
     }
 }
 
