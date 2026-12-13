@@ -382,6 +382,7 @@ private data class PublicationEvidence(
             val path = publicationPath(root, directory.path)
             try {
                 requireApfsAttachment(path)
+                if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(path)
                 val scoped = if (mountScope != null) linuxScopedMetadata(path, directory = true) else null
                 val matched = scoped != null && scoped.mountId.toString() == mountScope?.substringAfterLast('/') &&
                     scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
@@ -1237,6 +1238,7 @@ private fun collectObservation(
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
             visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
+            if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(dir)
             val indicators = changeIndicators(dir)
             if (indicators.device != device || !matchesScopedMount(dir, mountScope))
                 throw IOException("Nested mount prevents complete enumeration")
@@ -1360,6 +1362,13 @@ private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
 
 private fun matchesScopedMount(path: Path, scope: String?): Boolean =
     scope == null || uniqueLinuxMountId(path)?.toString() == scope.substringAfterLast('/')
+
+private fun requireNoBtrfsSnapshotStub(path: Path) {
+    // Btrfs snapshots omit nested subvolume contents and expose inode 2 in
+    // their place. That stub cannot establish that previously indexed files disappeared.
+    val inode = Files.getAttribute(path, "unix:ino", NOFOLLOW_LINKS) as Number
+    if (inode.toLong() == 2L) throw TraversalChanged("Btrfs snapshot omits an enrolled nested subvolume")
+}
 
 private fun linuxMountScope(path: Path): String? {
     if (System.getProperty("os.name") != "Linux") return null

@@ -158,6 +158,9 @@ To pin a Btrfs snapshot, use a new `rootId` with its `btrfsSnapshotUuid`,
 an absolute `mountPath` and the normal Linux volume enrollment fields.
 Sietch checks the mounted snapshot before scanning and rejects replacement
 with a different UUID under the same root ID.
+If a Btrfs snapshot represents a nested subvolume with an empty stub,
+Sietch preserves the current catalog. An explicitly ignored subtree remains
+outside the scan.
 [Btrfs subvolumes and snapshots](https://btrfs.readthedocs.io/en/latest/Subvolumes.html)
 
 For `sietch observe` on Linux, set `volumeUuid` and `partitionUuid` to the UUID
