@@ -184,14 +184,20 @@ private fun linuxScopedMetadata(descriptor: Int, path: String, flags: Int, direc
     }
 }
 
-internal fun withLinuxSealedFile(
-    path: Path, mountId: Long, fingerprint: String, size: Long, read: (FileChannel) -> Unit,
+private fun linuxCatalogNoFollowFlag(): Int? = when (System.getProperty("os.arch")) {
+    "amd64", "x86_64" -> 0x20000
+    "aarch64", "arm64" -> 0x8000
+    else -> null
+}
+
+internal fun linuxDescriptorHashingAvailable(): Boolean =
+    System.getProperty("os.name") == "Linux" && linuxCatalogNoFollowFlag() != null
+
+internal fun withLinuxCatalogFile(
+    path: Path, mountId: Long, fingerprint: String, size: Long, requireVerity: Boolean,
+    read: (FileChannel, () -> Unit) -> Unit,
 ) {
-    val noFollow = when (System.getProperty("os.arch")) {
-        "amd64", "x86_64" -> 0x20000
-        "aarch64", "arm64" -> 0x8000
-        else -> throw IOException("Sealed file descriptor validation is unavailable on this architecture")
-    }
+    val noFollow = linuxCatalogNoFollowFlag() ?: throw IOException("File descriptor validation is unavailable on this architecture")
     val library = NativeLibrary.getInstance("c")
     val close = library.getFunction("close")
     // O_PATH | O_CLOEXEC | O_NOFOLLOW prevents opening a replaced special file.
@@ -200,15 +206,18 @@ internal fun withLinuxSealedFile(
         when (val error = Native.getLastError()) {
             1, 13 -> throw AccessDeniedException(path.toString())
             2 -> throw NoSuchFileException(path.toString())
-            else -> throw IOException("Unable to open sealed source descriptor (errno $error)")
+            else -> throw IOException("Unable to open source descriptor (errno $error)")
         }
     }
     try {
-        val attributes = linuxScopedMetadata(descriptor, "", 0x1000, directory = false)
-        if (attributes == null || !attributes.verity || attributes.mountId != mountId ||
-            attributes.fingerprint != fingerprint || attributes.size != size
-        ) throw IOException("Opened sealed file no longer matches the enrolled source")
-        FileChannel.open(Path.of("/proc/self/fd/$descriptor"), READ).use(read)
+        fun validate() {
+            val attributes = linuxScopedMetadata(descriptor, "", 0x1000, directory = false)
+            if (attributes == null || (requireVerity && !attributes.verity) || attributes.mountId != mountId ||
+                attributes.fingerprint != fingerprint || attributes.size != size
+            ) throw IOException("Opened file no longer matches the enrolled source")
+        }
+        validate()
+        FileChannel.open(Path.of("/proc/self/fd/$descriptor"), READ).use { read(it, ::validate) }
     } finally {
         close.invokeInt(arrayOf(descriptor))
     }

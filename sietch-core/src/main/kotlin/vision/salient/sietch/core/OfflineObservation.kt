@@ -307,10 +307,12 @@ private data class PublicationEvidence(
     val countsNewExtPaths: Boolean = false,
     val sealedDescriptorChecked: Boolean = false,
     val nilfsSnapshot: String? = null,
+    val scopedDescriptorChecked: Boolean = false,
 ) {
     fun hasCurrentFileBoundary(work: ObservationWork): Boolean =
         fileBoundaryChecked && requireVerityFiles == work.requireVerityFiles &&
-            (!requireVerityFiles || sealedDescriptorChecked)
+            (!requireVerityFiles || sealedDescriptorChecked) &&
+            (requireVerityFiles || mountScope == null || !linuxDescriptorHashingAvailable() || scopedDescriptorChecked)
 
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot ?: nilfsSnapshot
     val snapshotKind: ObservationSourceKind? get() = when {
@@ -1389,7 +1391,11 @@ private fun collectObservation(
         ?: darwinMount?.let { "darwin-$filesystem/$it" }
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "") +
         (darwinMount?.let { "/darwin-$filesystem/$it" } ?: "") +
-        (if (work.requireVerityFiles) "/verity-descriptor-v1" else "")
+        (when {
+            work.requireVerityFiles -> "/verity-descriptor-v1"
+            mountScope != null && linuxDescriptorHashingAvailable() -> "/linux-descriptor-v1"
+            else -> ""
+        })
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null ||
@@ -1536,6 +1542,7 @@ private fun collectObservation(
         countsNewExtPaths = countsNewExtPaths,
         sealedDescriptorChecked = work.requireVerityFiles,
         nilfsSnapshot = nilfsSnapshot,
+        scopedDescriptorChecked = mountScope != null && linuxDescriptorHashingAvailable(),
     )
 
     work.check()
@@ -1558,8 +1565,11 @@ private fun collectObservation(
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
 
-private fun scopedHashIdentity(mountScope: String, requireVerityFiles: Boolean) =
-    if (requireVerityFiles) "verity-descriptor-v1/$mountScope" else mountScope
+private fun scopedHashIdentity(mountScope: String, requireVerityFiles: Boolean) = when {
+    requireVerityFiles -> "verity-descriptor-v1/$mountScope"
+    linuxDescriptorHashingAvailable() -> "linux-descriptor-v1/$mountScope"
+    else -> mountScope
+}
 
 private fun checkedVerityFile(path: Path, device: String, scope: String): LinuxScopedMetadata {
     val metadata = linuxScopedMetadata(path)
@@ -2451,13 +2461,14 @@ private fun hashObservedFile(
     val digest = restored ?: SHA256Digest()
     var offset = if (restored == null) 0L else requireNotNull(partial).offset
     var persisted = offset
-    fun persistProgress() {
+    fun persistProgress(validateOpenedFile: () -> Unit) {
         if (offset <= persisted || offset >= size) return
+        validateOpenedFile()
         if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
         checkpoint.savePartial(relativePath, partialFingerprint, size, offset, digest)
         persisted = offset
     }
-    fun readSource(input: FileChannel) {
+    fun readSource(input: FileChannel, validateOpenedFile: () -> Unit) {
         if (changeIndicators(file) != expected) throw IOException("File changed before hashing")
         input.position(offset)
         val buffer = ByteArray(64 * 1024)
@@ -2467,7 +2478,7 @@ private fun hashObservedFile(
                 work.check()
                 if (work.hashAllowance(buffer.size) == 0) throw ObservationBudgetReached("Scan hash budget exhausted")
             } catch (error: IOException) {
-                if (!Thread.currentThread().isInterrupted) persistProgress()
+                if (!Thread.currentThread().isInterrupted) persistProgress(validateOpenedFile)
                 throw error
             }
             bytes.clear()
@@ -2477,15 +2488,16 @@ private fun hashObservedFile(
             work.hashed(count)
             digest.update(buffer, 0, count)
             offset += count
-            if (offset - persisted >= 64L * 1024 * 1024) persistProgress()
+            if (offset - persisted >= 64L * 1024 * 1024) persistProgress(validateOpenedFile)
         }
+        validateOpenedFile()
     }
-    if (work.requireVerityFiles) {
+    if (work.requireVerityFiles || hashCacheScope?.startsWith("linux-descriptor-v1/") == true) {
         val mountId = hashCacheScope?.substringAfterLast('/')?.toLongOrNull()
-            ?: throw IOException("Sealed file hash scope is unavailable")
-        withLinuxSealedFile(file, mountId, fingerprint, size, ::readSource)
+            ?: throw IOException("Linux file hash scope is unavailable")
+        withLinuxCatalogFile(file, mountId, fingerprint, size, work.requireVerityFiles, ::readSource)
     } else {
-        FileChannel.open(file, READ, NOFOLLOW_LINKS).use(::readSource)
+        FileChannel.open(file, READ, NOFOLLOW_LINKS).use { readSource(it) {} }
     }
     if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
     if (persisted > 0 && offset > persisted) {
