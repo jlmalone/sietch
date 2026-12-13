@@ -42,6 +42,7 @@ import java.time.Instant
 import java.util.Timer
 import java.util.TimerTask
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -229,10 +230,13 @@ internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
 
 private class FileEvidenceChanged(val relativeFile: String) : TraversalChanged("Staged file evidence changed")
 
+private class FileBatchEvidenceChanged(val relativeFiles: List<String>) : TraversalChanged("Staged file evidence changed")
+
 private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception) {
     when (failure) {
         is DirectoryEvidenceChanged -> repairDirectory(failure.relativeDirectory)
         is FileEvidenceChanged -> repairFile(failure.relativeFile)
+        is FileBatchEvidenceChanged -> repairFiles(failure.relativeFiles)
         else -> resetTraversal()
     }
 }
@@ -602,11 +606,20 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         validateFile(batch.single())
                     } else {
                         val tasks = (0 until minOf(4, count)).map { worker ->
-                            workers.submit {
-                                for (index in worker until count step 4) validateFile(batch[index])
-                            }
+                            workers.submit(Callable<List<String>> {
+                                buildList {
+                                    for (index in worker until count step 4) {
+                                        try {
+                                            validateFile(batch[index])
+                                        } catch (changed: FileEvidenceChanged) {
+                                            add(changed.relativeFile)
+                                        }
+                                    }
+                                }
+                            })
                         }
-                        for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
+                        val changed = tasks.flatMap { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
+                        if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
                     }
                     cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
                     if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()

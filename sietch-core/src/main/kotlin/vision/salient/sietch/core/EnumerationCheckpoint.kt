@@ -400,14 +400,18 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending++
     }
 
-    fun repairFile(path: String) {
+    fun repairFile(path: String) = repairFiles(listOf(path))
+
+    fun repairFiles(paths: List<String>) {
         transactListing {
             connection.prepareStatement("DELETE FROM $workingTable WHERE sort_key=?").use {
-                it.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
-                it.executeUpdate()
+                for (path in paths) {
+                    it.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
+                    it.executeUpdate()
+                    deleteListing(path, "observed_files")
+                    rewindAncestors(path) {}
+                }
             }
-            deleteListing(path, "observed_files")
-            rewindAncestors(path) {}
         }
         pending++
     }
