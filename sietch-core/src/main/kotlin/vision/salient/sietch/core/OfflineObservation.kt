@@ -194,8 +194,10 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     private var listingSpoolBytes = 0L
     private var nativeListings = 0
 
+    fun canStartNativeListing(): Boolean = nativeListings < 8
+
     fun <T> nativeListing(action: () -> T): T {
-        if (nativeListings >= 8) throw ObservationBudgetReached("Nested native listing budget exhausted")
+        if (!canStartNativeListing()) throw ObservationBudgetReached("Nested native listing budget exhausted")
         nativeListings++
         try {
             return action()
@@ -2128,7 +2130,7 @@ private fun walkListed(
             }
         }
     } else if (enumeration?.streamsNativeListing(relative) == true) {
-        val linuxDirectory = linuxFindDirectory(path)
+        val linuxDirectory = if (work.canStartNativeListing()) linuxFindDirectory(path) else null
         if (linuxDirectory != null) {
             if (linuxDirectory.fingerprint != identity ||
                 (mountScope != null && linuxDirectory.mountId.toString() != mountScope.substringAfterLast('/'))
