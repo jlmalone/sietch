@@ -231,7 +231,7 @@ fun observeRoot(
                         }
                     } else validatePublication()
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
-                    runCatching { enumeration?.clear() }
+                    runCatching { enumeration?.finishScan() }
                     runCatching { Files.deleteIfExists(checkpointPath) }
                     runCatching { checkpoint.discardPartial() }
                     observation
@@ -273,6 +273,7 @@ private fun collectObservation(
     require(rootAttributes.isDirectory && rootAttributes.fileKey() != null)
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
+    enumeration?.bindRoot(rootIdentity)
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles = previous?.files.orEmpty().associateBy(ObservedFile::relativePath)
     val files = mutableListOf<ObservedFile>()

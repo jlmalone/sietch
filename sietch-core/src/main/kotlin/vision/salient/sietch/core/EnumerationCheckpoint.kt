@@ -38,6 +38,8 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_resume (id INTEGER PRIMARY KEY, root_identity TEXT NOT NULL, path TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listings (path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listing_pages (path TEXT NOT NULL, ordinal INTEGER NOT NULL, page BLOB NOT NULL, PRIMARY KEY(path, ordinal))")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS checkpoint_root (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
+            it.executeUpdate("CREATE TEMP TABLE used_listings (path TEXT PRIMARY KEY)")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -50,6 +52,44 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     )
     private var pending = 0
     private var listingBytes: Long? = null
+    private var boundRoot: String? = null
+
+    fun bindRoot(rootIdentity: String) {
+        if (boundRoot == rootIdentity) return
+        val existing = connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT identity FROM checkpoint_root WHERE id = 1").use {
+                if (it.next()) it.getString(1) else null
+            }
+        }
+        if (existing != rootIdentity) {
+            connection.createStatement().use {
+                it.executeUpdate("DELETE FROM visited_entries")
+                it.executeUpdate("DELETE FROM observed_files")
+                it.executeUpdate("DELETE FROM native_listings")
+                it.executeUpdate("DELETE FROM large_listing_pages")
+                it.executeUpdate("DELETE FROM large_listings")
+                it.executeUpdate("DELETE FROM used_listings")
+            }
+            connection.prepareStatement("""
+                INSERT INTO checkpoint_root(id, identity) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET identity = excluded.identity
+            """.trimIndent()).use {
+                it.setString(1, rootIdentity)
+                it.executeUpdate()
+            }
+            connection.commit()
+            pending = 0
+            listingBytes = 0
+        }
+        boundRoot = rootIdentity
+    }
+
+    private val markListingUsed = connection.prepareStatement("INSERT OR IGNORE INTO used_listings(path) VALUES (?)")
+
+    private fun noteListing(path: String) {
+        markListingUsed.setString(1, path)
+        markListingUsed.executeUpdate()
+    }
 
     fun resumeAt(rootIdentity: String): Path? =
         connection.prepareStatement("SELECT path FROM traversal_resume WHERE id = 1 AND root_identity = ?").use {
@@ -79,13 +119,17 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(2, identity)
             it.executeQuery().use { rows -> if (rows.next()) rows.getBytes(1) else null }
         }
-        if (small != null) return small.inputStream()
+        if (small != null) {
+            noteListing(path)
+            return small.inputStream()
+        }
         val bytes = connection.prepareStatement("SELECT bytes FROM large_listings WHERE path = ? AND identity = ?").use {
             it.setString(1, path)
             it.setString(2, identity)
             it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else return null }
         }
         if (bytes !in 1..LISTING_LIMIT) throw IOException("Invalid cached directory listing size")
+        noteListing(path)
         return object : InputStream() {
             private var position = 0L
             private var current = ByteArray(0).inputStream()
@@ -152,6 +196,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     fun recordListing(path: String, identity: String, listing: ByteArray) {
+        if (listing.isEmpty()) return
         val updatedTotal = listingTotalAfterReplacement(path, listing.size.toLong())
         if (updatedTotal > LISTING_LIMIT) return
         deleteListing(path, "large_listing_pages")
@@ -166,6 +211,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate()
         }
         listingBytes = updatedTotal
+        noteListing(path)
         if (++pending >= 32) flush()
     }
 
@@ -200,6 +246,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
         listingBytes = updatedTotal
+        noteListing(path)
         pending++
         flush()
     }
@@ -272,19 +319,21 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending = 0
     }
 
-    fun clear() {
+    fun finishScan() {
+        // Keep only used, complete listings. Future walks still validate each
+        // cached directory identity and visit all listed children.
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM visited_entries")
             it.executeUpdate("DELETE FROM observed_files")
-            it.executeUpdate("DELETE FROM native_listings")
-            it.executeUpdate("DELETE FROM native_backend")
             it.executeUpdate("DELETE FROM traversal_resume")
-            it.executeUpdate("DELETE FROM large_listing_pages")
-            it.executeUpdate("DELETE FROM large_listings")
+            it.executeUpdate("DELETE FROM native_listings WHERE path NOT IN (SELECT path FROM used_listings)")
+            it.executeUpdate("DELETE FROM large_listing_pages WHERE path NOT IN (SELECT path FROM used_listings)")
+            it.executeUpdate("DELETE FROM large_listings WHERE path NOT IN (SELECT path FROM used_listings)")
+            it.executeUpdate("DELETE FROM used_listings")
         }
         connection.commit()
         pending = 0
-        listingBytes = 0
+        listingBytes = null
     }
 
     override fun close() {
