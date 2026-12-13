@@ -282,6 +282,9 @@ private data class PublicationEvidence(
     val darwinFatMountIdentity: String? = null,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
+    val hashCacheScope: String? get() = mountScope
+        ?: darwinNtfsMountIdentity?.let { "darwin-ntfs/$it" }
+        ?: darwinFatMountIdentity?.let { "darwin-msdos/$it" }
 
     fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
@@ -1087,12 +1090,12 @@ private fun <T : Any> resumePublication(
         work.check()
         if (!pending.unchanged) {
             val receipt = PublicationCommit(
-                renameIdentity(files.observation), summary, pending.evidence.directoryEpoch, pending.evidence.mountScope,
+                renameIdentity(files.observation), summary, pending.evidence.directoryEpoch, pending.evidence.hashCacheScope,
                 Instant.now().toString(),
             )
             replaceObservation(files.commit, Json.encodeToString(PublicationCommit.serializer(), receipt))
         }
-        pending.unchanged to PublicationResult(summary, value, pending.evidence.mountScope)
+        pending.unchanged to PublicationResult(summary, value, pending.evidence.hashCacheScope)
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: Exception) {
@@ -1150,6 +1153,7 @@ private fun collectObservation(
         mountedBtrfsSnapshot(root, detectedScope, work)
     } else null
     val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null || btrfsSnapshot != null }
+    val hashCacheScope = mountScope ?: darwinMount?.let { "darwin-$filesystem/$it" }
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "") +
         (darwinMount?.let { "/darwin-$filesystem/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
@@ -1177,7 +1181,8 @@ private fun collectObservation(
         (os.startsWith("Mac") && filesystem == "ntfs")
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
     val indexed = enumeration?.hasPublishedRows(previousIdentity) == true
-    val reusePublished = mountScope == null || enumeration?.publishedMountMatches(previousIdentity, mountScope) == true
+    val reusePublished = if (hashCacheScope == null) !readOnlyDarwinPaging
+        else enumeration?.publishedMountMatches(previousIdentity, hashCacheScope) == true
     val files = mutableListOf<ObservedFile>()
     val rules = SietchIgnoreChain.create()
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
@@ -1249,11 +1254,11 @@ private fun collectObservation(
             val (fingerprint, size) = expected
             val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
             val cached = previousFile?.takeIf { reusePublished && it.fingerprint == fingerprint && it.size == size }
-                ?: (if (mountScope == null) checkpoint.find(path) else null)
+                ?: (if (hashCacheScope == null && !readOnlyDarwinPaging) checkpoint.find(path) else null)
                     ?.takeIf { it.fingerprint == fingerprint && it.size == size }
                 ?: enumeration?.observed(path)?.takeIf { it.fingerprint == fingerprint && it.size == size }
             val observed = cached ?: ObservedFile(
-                path, hashObservedFile(file, path, expected, work, checkpoint, mountScope),
+                path, hashObservedFile(file, path, expected, work, checkpoint, hashCacheScope),
                 size, fingerprint, Instant.now().toString(),
             )
             if (cached == null) {
@@ -1291,8 +1296,8 @@ private fun collectObservation(
         mountScope = mountScope,
         zfsSnapshot = zfsSnapshot,
         requiresReadOnlyMount = (readOnlyLinuxPaging || readOnlyDarwinPaging) && pageBackend != null,
-        darwinNtfsMountIdentity = darwinMount.takeIf { pageBackend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY },
-        darwinFatMountIdentity = darwinMount.takeIf { pageBackend == DirectoryPageBackend.DARWIN_FAT_READ_ONLY },
+        darwinNtfsMountIdentity = darwinMount.takeIf { filesystem == "ntfs" },
+        darwinFatMountIdentity = darwinMount.takeIf { filesystem == "msdos" },
     )
 
     work.check()
@@ -1944,10 +1949,10 @@ private fun hashObservedFile(
     expected: ChangeIndicators,
     work: ObservationWork,
     checkpoint: ObservationCheckpoint,
-    mountScope: String?,
+    hashCacheScope: String?,
 ): String {
     val (fingerprint, size) = expected
-    val partialFingerprint = fingerprint + (mountScope?.let { "/$it" } ?: "")
+    val partialFingerprint = fingerprint + (hashCacheScope?.let { "/$it" } ?: "")
     val partial = checkpoint.partial(relativePath, partialFingerprint, size)
     val restored = partial?.let { runCatching { SHA256Digest(it.digestState) }.getOrNull() }
     val digest = restored ?: SHA256Digest()
