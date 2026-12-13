@@ -2012,6 +2012,7 @@ private fun walkListed(
                     walkChild(child, uncached = true)
                 }
             }
+            work.check()
             capturing = false
             checkDirectory()
             val spill = spool
@@ -2243,9 +2244,9 @@ private fun readNativeListing(
                     true
                 }
             }
-            capturing = false
             if (spooled) {
                 work.check()
+                capturing = false
                 consume(spool)
             }
         }
