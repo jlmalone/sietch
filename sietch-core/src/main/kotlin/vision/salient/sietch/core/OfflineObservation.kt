@@ -228,6 +228,9 @@ internal open class TraversalChanged(message: String) : IOException(message)
 internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
     TraversalChanged("Directory membership or ignore evidence changed")
 
+private class DirectoryBatchEvidenceChanged(val relativeDirectories: List<String>) :
+    TraversalChanged("Directory membership or ignore evidence changed")
+
 private class FileEvidenceChanged(val relativeFile: String) : TraversalChanged("Staged file evidence changed")
 
 private class FileBatchEvidenceChanged(val relativeFiles: List<String>) : TraversalChanged("Staged file evidence changed")
@@ -235,6 +238,7 @@ private class FileBatchEvidenceChanged(val relativeFiles: List<String>) : Traver
 private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception) {
     when (failure) {
         is DirectoryEvidenceChanged -> repairDirectory(failure.relativeDirectory)
+        is DirectoryBatchEvidenceChanged -> repairDirectories(failure.relativeDirectories)
         is FileEvidenceChanged -> repairFile(failure.relativeFile)
         is FileBatchEvidenceChanged -> repairFiles(failure.relativeFiles)
         else -> resetTraversal()
@@ -350,11 +354,20 @@ private data class PublicationEvidence(
                 } else {
                     workersStarted = true
                     val tasks = (0 until 4).map { worker ->
-                        workers.submit {
-                            for (index in worker until page.size step 4) validateDirectory(page[index])
-                        }
+                        workers.submit(Callable<List<String>> {
+                            buildList {
+                                for (index in worker until page.size step 4) {
+                                    try {
+                                        validateDirectory(page[index])
+                                    } catch (changed: DirectoryEvidenceChanged) {
+                                        add(changed.relativeDirectory)
+                                    }
+                                }
+                            }
+                        })
                     }
-                    for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
+                    val changed = tasks.flatMap { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
+                    if (changed.isNotEmpty()) throw DirectoryBatchEvidenceChanged(changed)
                 }
                 if (progress != null && epoch != null && snapshot != null) {
                     requireSnapshot(checkedRoot(resolveRoot), work)

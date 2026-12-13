@@ -180,7 +180,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
         if (saved != null && saved.first == base) {
-            repairSubtree(check)
+            repairSubtrees(check)
             return TraversalEpoch(saved.second, resumed = true)
         }
         resetTraversal()
@@ -388,14 +388,23 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending++
     }
 
-    fun repairDirectory(path: String) {
-        if (path.isEmpty()) {
+    fun repairDirectory(path: String) = repairDirectories(listOf(path))
+
+    fun repairDirectories(paths: List<String>) {
+        if ("" in paths) {
             resetTraversal()
             return
         }
-        connection.prepareStatement("INSERT OR REPLACE INTO traversal_repair(id, path) VALUES (1, ?)").use {
-            it.setString(1, path)
-            it.executeUpdate()
+        val repairRoots = mutableListOf<String>()
+        for (path in paths.distinct().sorted()) {
+            if (repairRoots.none { path.startsWith("$it/") }) repairRoots += path
+        }
+        connection.prepareStatement("INSERT INTO traversal_repair(path) VALUES (?)").use { statement ->
+            for (path in repairRoots) {
+                statement.setString(1, path)
+                statement.addBatch()
+            }
+            statement.executeBatch()
         }
         pending++
     }
@@ -416,12 +425,25 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending++
     }
 
-    private fun repairSubtree(check: () -> Unit) {
-        val path = connection.createStatement().use {
-            it.executeQuery("SELECT path FROM traversal_repair WHERE id=1").use { rows ->
-                if (rows.next()) rows.getString(1) else return
+    private fun repairSubtrees(check: () -> Unit) {
+        while (true) {
+            check()
+            val (id, path) = connection.createStatement().use {
+                it.executeQuery("SELECT id, path FROM traversal_repair ORDER BY id LIMIT 1").use { rows ->
+                    if (rows.next()) rows.getLong(1) to rows.getString(2) else return
+                }
             }
+            repairSubtree(path, check)
+            connection.prepareStatement("DELETE FROM traversal_repair WHERE id=?").use {
+                it.setLong(1, id)
+                it.executeUpdate()
+            }
+            pending++
+            flush()
         }
+    }
+
+    private fun repairSubtree(path: String, check: () -> Unit) {
         for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", workingTable)) {
             val staged = table == workingTable
             val column = if (staged) "sort_key" else "path"
@@ -443,9 +465,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
         rewindAncestors(path, check)
-        connection.createStatement().use { it.executeUpdate("DELETE FROM traversal_repair WHERE id=1") }
-        pending++
-        flush()
     }
 
     private fun rewindAncestors(path: String, check: () -> Unit) {
