@@ -545,11 +545,13 @@ private data class PublicationCommit(
     val fileIdentity: String, val summary: ObservationSummary, val directoryEpoch: String?, val mountScope: String?,
     val validatedAt: String,
     val snapshotKind: ObservationSourceKind? = null,
+    val verityFiles: Boolean = false,
 )
 
 private data class PublicationResult<T>(
     val summary: ObservationSummary, val value: T, val mountScope: String? = null,
     val snapshotKind: ObservationSourceKind? = null,
+    val verityFiles: Boolean = false,
 )
 
 @Serializable
@@ -916,7 +918,8 @@ private fun recoverPublicationCommit(
         }
         if (indexAvailable) checkpoint.finishScan(currentIdentity, pruneListings = false, mountScope = receipt.mountScope)
     }
-    savePublishedObservationFreshness(work.state, currentIdentity, receipt.summary, receipt.validatedAt, receipt.snapshotKind)
+    savePublishedObservationFreshness(work.state, currentIdentity, receipt.summary, receipt.validatedAt,
+        receipt.snapshotKind, receipt.verityFiles)
     replaceObservation(work.state.resolve("scan-succeeded"), receipt.validatedAt)
     files.discard()
     return receipt.summary
@@ -1105,7 +1108,8 @@ private fun <T : Any> observeRootResult(
                     savePublicationBaseline(baselinePath, publishedIdentity, observation.summary)
                     enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal, mountScope = observation.mountScope)
                     val validatedAt = Instant.now().toString()
-                    savePublishedObservationFreshness(state, publishedIdentity, observation.summary, validatedAt, observation.snapshotKind)
+                    savePublishedObservationFreshness(state, publishedIdentity, observation.summary, validatedAt,
+                        observation.snapshotKind, observation.verityFiles)
                     replaceObservation(state.resolve("scan-succeeded"), validatedAt)
                     pendingFiles.discard()
                     runCatching { Files.deleteIfExists(checkpointPath) }
@@ -1203,14 +1207,17 @@ private fun <T : Any> resumePublication(
         if (baseIdentity != liveBaseIdentity) throw IOException("Published base observation was replaced")
         checkStagedFiles(pending)
         work.check()
+        val verityFiles = pending.evidence.requireVerityFiles && summary.fileCount > 0
         if (!pending.unchanged) {
             val receipt = PublicationCommit(
                 renameIdentity(files.observation), summary, pending.evidence.directoryEpoch, pending.evidence.hashCacheScope,
-                Instant.now().toString(), pending.evidence.snapshotKind,
+                Instant.now().toString(), pending.evidence.snapshotKind, verityFiles,
             )
             replaceObservation(files.commit, Json.encodeToString(PublicationCommit.serializer(), receipt))
         }
-        pending.unchanged to PublicationResult(summary, value, pending.evidence.hashCacheScope, pending.evidence.snapshotKind)
+        pending.unchanged to PublicationResult(
+            summary, value, pending.evidence.hashCacheScope, pending.evidence.snapshotKind, verityFiles,
+        )
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: Exception) {

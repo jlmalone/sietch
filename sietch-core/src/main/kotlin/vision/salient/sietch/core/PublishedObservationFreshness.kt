@@ -12,12 +12,15 @@ import java.time.format.DateTimeParseException
 @Serializable
 enum class ObservationSourceKind { APFS_SNAPSHOT, BTRFS_SNAPSHOT, ZFS_SNAPSHOT }
 
-data class PublishedObservationValidation(val validatedAt: Instant, val snapshotKind: ObservationSourceKind?)
+data class PublishedObservationValidation(
+    val validatedAt: Instant, val snapshotKind: ObservationSourceKind?, val verityFiles: Boolean = false,
+)
 
 @Serializable
 private data class FreshnessReceipt(
     val format: Int, val identity: String, val summary: ObservationSummary, val validatedAt: String,
     val snapshotKind: ObservationSourceKind? = null,
+    val verityFiles: Boolean = false,
 )
 
 private const val FRESHNESS_RECEIPT = "published-observation-freshness.json"
@@ -26,8 +29,9 @@ private const val MAX_FRESHNESS_RECEIPT_BYTES = 4096
 internal fun savePublishedObservationFreshness(
     state: Path, identity: String, summary: ObservationSummary, validatedAt: String,
     snapshotKind: ObservationSourceKind? = null,
+    verityFiles: Boolean = false,
 ) {
-    val receipt = FreshnessReceipt(1, identity, summary, validatedAt, snapshotKind)
+    val receipt = FreshnessReceipt(1, identity, summary, validatedAt, snapshotKind, verityFiles)
     replaceObservation(state.resolve(FRESHNESS_RECEIPT), Json.encodeToString(FreshnessReceipt.serializer(), receipt))
 }
 
@@ -50,7 +54,7 @@ fun readPublishedObservationValidation(observation: Path, expected: ObservationS
             stagedIdentity(observation) != identity
         ) return null
         val validatedAt = Instant.parse(receipt.validatedAt).takeUnless { it.isAfter(Instant.now()) } ?: return null
-        PublishedObservationValidation(validatedAt, receipt.snapshotKind)
+        PublishedObservationValidation(validatedAt, receipt.snapshotKind, receipt.verityFiles)
     } catch (_: IOException) {
         null
     } catch (_: IllegalArgumentException) {
