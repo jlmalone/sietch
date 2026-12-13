@@ -645,7 +645,6 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         throw IOException("Pending observation file index changed")
     }
     val resumable = pending.evidence.snapshotIdentity != null
-    pending.evidence.requireSnapshot(root, work)
     val start = if (resumable && Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
         readPublicationFile(files.progress, PublicationProgress.serializer(), work)
             .takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
@@ -936,7 +935,7 @@ private fun <T : Any> observeRootResult(
                             seed.baseIdentity != currentIdentity ||
                             seed.header.originId != originId || seed.header.rootId != rootId
                         ) throw TraversalChanged("Catalog assembly no longer matches the enrolled root or base revision")
-                        seed.evidence.checkedRoot(resolveRoot)
+                        seed.evidence.requireSnapshot(seed.evidence.checkedRoot(resolveRoot), work)
                         assembleCatalog(pendingFiles, seed, enumeration, work)
                     }
                     val resumed = if (limits == null) null else resumePublication(
@@ -1048,6 +1047,7 @@ private fun <T : Any> resumePublication(
             summary.fileCount < 0 || (pending.unchanged && summary != base)
         ) throw IOException("Pending observation no longer matches its enrolled root")
         val root = pending.evidence.checkedRoot(resolveRoot)
+        pending.evidence.requireSnapshot(root, work)
         pending.evidence.requireTraversal(enumeration)
         checkStagedFiles(pending)
         val value = resultOf(summary) {
@@ -1059,6 +1059,9 @@ private fun <T : Any> resumePublication(
         val mutable = pending.evidence.snapshotIdentity == null
         var validationPhase = "file metadata validation"
         try {
+            // Full-result callers can spend time decoding the candidate.
+            // Reconfirm the snapshot before using any retained file checks.
+            if (pending.evidence.snapshotIdentity != null) pending.evidence.requireSnapshot(root, work)
             validatePendingFiles(pending, files, root, work)
             validationPhase = "directory and ignore-rule validation"
             pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
