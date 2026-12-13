@@ -1131,6 +1131,7 @@ private fun collectObservation(
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
     val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("ext2", "vfat", "msdos", "ntfs3")
+    val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem == "ntfs"
     val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
     val detectedScope = if (requiresMountScope || os == "Linux" && filesystem in setOf("btrfs", "zfs")) {
@@ -1146,9 +1147,8 @@ private fun collectObservation(
     enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
-        (readOnlyLinuxPaging && store?.isReadOnly != true) ||
-        (filesystem == "zfs" && zfsSnapshot == null) ||
-        (os.startsWith("Mac") && filesystem == "ntfs" && store?.isReadOnly != true)
+        ((readOnlyLinuxPaging || readOnlyDarwinPaging) && store?.isReadOnly != true) ||
+        (filesystem == "zfs" && zfsSnapshot == null)
     ) null else {
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
     }
@@ -1158,6 +1158,7 @@ private fun collectObservation(
         (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
         when (pageBackend) {
             DirectoryPageBackend.DARWIN_APFS -> "/darwin-pages"
+            DirectoryPageBackend.DARWIN_NTFS_READ_ONLY -> "/darwin-ntfs-read-only"
             null -> ""
             else -> "/${pageBackend.name}"
         }
@@ -1279,7 +1280,7 @@ private fun collectObservation(
         btrfsSnapshot = btrfsSnapshot,
         mountScope = mountScope,
         zfsSnapshot = zfsSnapshot,
-        requiresReadOnlyMount = readOnlyLinuxPaging && pageBackend != null,
+        requiresReadOnlyMount = (readOnlyLinuxPaging || readOnlyDarwinPaging) && pageBackend != null,
     )
 
     work.check()
@@ -1592,6 +1593,9 @@ private fun walkListed(
         while (true) {
             work.check()
             checkDirectory()
+            if (backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && !Files.getFileStore(path).isReadOnly) {
+                throw NativeCursorUnavailable("NTFS directory is no longer mounted read-only")
+            }
             val reader = NativeDirectoryPages.open(path, backend)
             if (reader == null) {
                 if (cursor != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
