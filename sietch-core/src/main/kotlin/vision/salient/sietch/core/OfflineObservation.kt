@@ -364,7 +364,7 @@ private data class AssemblySeed(
 )
 
 @Serializable
-private data class PublicationBaseline(val identity: String, val summary: ObservationSummary)
+internal data class PublicationBaseline(val identity: String, val summary: ObservationSummary)
 
 @Serializable
 private data class PublicationCommit(
@@ -571,7 +571,7 @@ private fun ignoreIndicators(path: Path): ChangeIndicators? {
 
 private fun ignoreFingerprint(path: Path): String? = ignoreIndicators(path)?.let { "${it.fingerprint}:${it.size}" }
 
-private fun stagedIdentity(path: Path): String =
+internal fun stagedIdentity(path: Path): String =
     changeIndicators(path, regularOnly = true).let { "${it.fingerprint}:${it.size}" }
 
 private fun renameIdentity(path: Path): String {
