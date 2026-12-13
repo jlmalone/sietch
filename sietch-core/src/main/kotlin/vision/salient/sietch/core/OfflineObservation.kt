@@ -1016,8 +1016,9 @@ private fun collectObservation(
     val os = System.getProperty("os.name")
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
-    val linuxFat = os == "Linux" && filesystem in setOf("vfat", "msdos")
-    val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs") || linuxFat && store?.isReadOnly == true
+    val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("vfat", "msdos", "ntfs3")
+    val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs") ||
+        readOnlyLinuxPaging && store?.isReadOnly == true
     val detectedScope = if (requiresMountScope || os == "Linux" && filesystem == "zfs") linuxMountScope(root) else null
     val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
     val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null }
@@ -1027,7 +1028,7 @@ private fun collectObservation(
     enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
-        (linuxFat && store?.isReadOnly != true) ||
+        (readOnlyLinuxPaging && store?.isReadOnly != true) ||
         (filesystem == "zfs" && zfsSnapshot == null) ||
         (os.startsWith("Mac") && filesystem == "ntfs" && store?.isReadOnly != true)
     ) null else {
@@ -1160,7 +1161,7 @@ private fun collectObservation(
         btrfsSnapshot = btrfsSnapshot,
         mountScope = mountScope,
         zfsSnapshot = zfsSnapshot,
-        requiresReadOnlyMount = linuxFat && pageBackend != null,
+        requiresReadOnlyMount = readOnlyLinuxPaging && pageBackend != null,
     )
 
     work.check()

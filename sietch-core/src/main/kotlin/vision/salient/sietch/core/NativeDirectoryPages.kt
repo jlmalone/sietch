@@ -29,12 +29,15 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_ZFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_FAT_X64("c", "getdents64", 0x000B0000),
     LINUX_FAT_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_NTFS3_X64("c", "getdents64", 0x000B0000),
+    LINUX_NTFS3_ARM64("c", "getdents64", 0x0008C000),
     LINUX_EXFAT_X64("c", "getdents64", 0x000B0000),
     LINUX_EXFAT_ARM64("c", "getdents64", 0x0008C000);
 
     val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
     val isDarwin: Boolean get() = this == DARWIN_APFS || this == DARWIN_NTFS_READ_ONLY
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
+    val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val usesTerminalCursor: Boolean get() = isZfs || this == DARWIN_NTFS_READ_ONLY
 
     companion object {
@@ -52,6 +55,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "zfs" && architecture in setOf("aarch64", "arm64") -> LINUX_ZFS_ARM64
                 os == "Linux" && filesystem in setOf("vfat", "msdos") && architecture in setOf("amd64", "x86_64") -> LINUX_FAT_X64
                 os == "Linux" && filesystem in setOf("vfat", "msdos") && architecture in setOf("aarch64", "arm64") -> LINUX_FAT_ARM64
+                os == "Linux" && filesystem == "ntfs3" && architecture in setOf("amd64", "x86_64") -> LINUX_NTFS3_X64
+                os == "Linux" && filesystem == "ntfs3" && architecture in setOf("aarch64", "arm64") -> LINUX_NTFS3_ARM64
                 os == "Linux" && filesystem == "exfat" && architecture in setOf("amd64", "x86_64") -> LINUX_EXFAT_X64
                 os == "Linux" && filesystem == "exfat" && architecture in setOf("aarch64", "arm64") -> LINUX_EXFAT_ARM64
                 else -> null
@@ -142,6 +147,7 @@ internal class NativeDirectoryPages private constructor(
 ) : AutoCloseable {
     private val buffer = Memory(8192)
     private val base = Memory(Long.SIZE_BYTES.toLong())
+    private var ntfs3Started = false
 
     fun btrfsSnapshotIdentity(): String? {
         if (!backend.isBtrfs) return null
@@ -189,6 +195,13 @@ internal class NativeDirectoryPages private constructor(
     }
 
     private fun readRaw(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
+        if (backend.isNtfs3 && !ntfs3Started && offset != 0L) {
+            // The driver tracks a directory version from its initial read at offset zero.
+            // Prime the reopened descriptor without consuming catalog entries.
+            val primed = readEntries.invokeLong(arrayOf(descriptor, buffer, 48L))
+            if (primed < 0) throw nativeDirectoryFailure(backend, "Unable to initialize native NTFS3 directory position")
+            if (primed != 48L) throw NativeCursorUnavailable("Unexpected initial NTFS3 directory records")
+        }
         if (offset < 0 || seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset) {
             throw NativeCursorUnavailable("Unable to restore native directory position")
         }
@@ -199,6 +212,7 @@ internal class NativeDirectoryPages private constructor(
             else arrayOf(descriptor, buffer, buffer.size())
         val count = readEntries.invokeLong(arguments)
         if (count < 0) throw nativeDirectoryFailure(backend, "Unable to read native directory page")
+        if (backend.isNtfs3) ntfs3Started = true
         if (count > payloadLimit) throw NativeCursorUnavailable("Invalid native directory page size")
         if (darwin && base.getLong(0) != offset) {
             throw NativeCursorUnavailable("Native directory page started at an unexpected position")
