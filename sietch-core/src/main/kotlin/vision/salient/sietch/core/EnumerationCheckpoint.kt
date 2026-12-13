@@ -101,6 +101,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_repair (id INTEGER PRIMARY KEY, path TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_file_repair (path TEXT PRIMARY KEY)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_repair_rewind (id INTEGER PRIMARY KEY, next_path TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS published_mount_scope (id INTEGER PRIMARY KEY, scope TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS published_scan_cache_cleanup (id INTEGER PRIMARY KEY)")
@@ -214,6 +215,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
         if (saved != null && saved.first == base) {
             repairSubtrees(check)
+            repairQueuedFiles(check)
             return TraversalEpoch(saved.second, resumed = true)
         }
         resetTraversal()
@@ -445,6 +447,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             SELECT EXISTS (SELECT 1 FROM traversal_directories WHERE path='' AND complete=1)
                AND NOT EXISTS (SELECT 1 FROM traversal_directories WHERE complete=0)
                AND NOT EXISTS (SELECT 1 FROM traversal_repair)
+               AND NOT EXISTS (SELECT 1 FROM traversal_file_repair)
             FROM traversal_epoch WHERE id=1 AND started=?
         """.trimIndent()).use {
             it.setString(1, epoch)
@@ -569,6 +572,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM traversal_epoch")
             it.executeUpdate("DELETE FROM traversal_repair")
+            it.executeUpdate("DELETE FROM traversal_file_repair")
             it.executeUpdate("DELETE FROM traversal_repair_rewind")
             it.executeUpdate("DELETE FROM traversal_priority_capture")
         }
@@ -599,18 +603,44 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     fun repairFile(path: String) = repairFiles(listOf(path))
 
     fun repairFiles(paths: List<String>) {
+        connection.prepareStatement("INSERT OR IGNORE INTO traversal_file_repair(path) VALUES (?)").use { insert ->
+            for (path in paths.distinct()) {
+                insert.setString(1, path)
+                insert.addBatch()
+            }
+            insert.executeBatch()
+        }
+        pending++
+    }
+
+    private fun repairQueuedFiles(check: () -> Unit) {
+        while (true) {
+            check()
+            val paths = connection.createStatement().use { statement ->
+                statement.executeQuery("SELECT path FROM traversal_file_repair ORDER BY path LIMIT 16").use { rows ->
+                    buildList { while (rows.next()) add(rows.getString(1)) }
+                }
+            }
+            if (paths.isEmpty()) return
+            applyFileRepairs(paths)
+            connection.commit()
+            pending = 0
+        }
+    }
+
+    private fun applyFileRepairs(paths: List<String>) {
         transactListing {
             val rewound = mutableSetOf<String>()
             connection.prepareStatement("DELETE FROM $workingTable WHERE sort_key=?").use {
-                for (path in paths.distinct()) {
+                for (path in paths) {
                     it.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
                     it.executeUpdate()
                     deleteListing(path, "observed_files")
                     rewindAncestors(path.substringBeforeLast('/', ""), rewound = rewound) {}
+                    deleteListing(path, "traversal_file_repair")
                 }
             }
         }
-        pending++
     }
 
     private fun repairSubtrees(check: () -> Unit) {
