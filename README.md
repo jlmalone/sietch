@@ -164,6 +164,11 @@ position. If the positions disagree, the next scan uses the streaming
 fallback. Directory identity and final validation still gate publication.
 [Apple NTFS directory implementation](https://raw.githubusercontent.com/apple-oss-distributions/ntfs/main/kext/ntfs_dir.c)
 
+Sietch applies the same tagged and logical position check to read-only
+macOS HFS+ mounts that report `hfs`. A changed mount or preceding page
+invalidates the checkpoint. Final file validation still runs in one cycle.
+[Apple HFS+ directory iterator](https://github.com/apple-oss-distributions/hfs/blob/main/core/hfs_vnops.c)
+
 On read-only macOS FAT mounts that report `msdos`, native paging can resume
 from the driver's directory position. Sietch checks the mount and preceding
 page before resuming. If the cursor cannot be confirmed, it uses the portable

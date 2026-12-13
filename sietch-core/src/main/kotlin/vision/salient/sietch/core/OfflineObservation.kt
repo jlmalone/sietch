@@ -284,6 +284,7 @@ private data class PublicationEvidence(
     val darwinNtfsMountIdentity: String? = null,
     val darwinFatMountIdentity: String? = null,
     val fileBoundaryChecked: Boolean = false,
+    val darwinHfsMountIdentity: String? = null,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
     val snapshotKind: ObservationSourceKind? get() = when {
@@ -295,6 +296,7 @@ private data class PublicationEvidence(
     val hashCacheScope: String? get() = mountScope
         ?: darwinNtfsMountIdentity?.let { "darwin-ntfs/$it" }
         ?: darwinFatMountIdentity?.let { "darwin-msdos/$it" }
+        ?: darwinHfsMountIdentity?.let { "darwin-hfs/$it" }
 
     fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
@@ -329,7 +331,8 @@ private data class PublicationEvidence(
             throw TraversalChanged("Enrolled filesystem is no longer mounted read-only")
         }
         if (darwinNtfsMountIdentity != null && darwinReadOnlyMountIdentity(root, "ntfs") != darwinNtfsMountIdentity ||
-            darwinFatMountIdentity != null && darwinReadOnlyMountIdentity(root, "msdos") != darwinFatMountIdentity
+            darwinFatMountIdentity != null && darwinReadOnlyMountIdentity(root, "msdos") != darwinFatMountIdentity ||
+            darwinHfsMountIdentity != null && darwinReadOnlyMountIdentity(root, "hfs") != darwinHfsMountIdentity
         ) {
             throw TraversalChanged("The read-only mount identity changed during the scan")
         }
@@ -1201,7 +1204,7 @@ private fun collectObservation(
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
     val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3")
-    val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos")
+    val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
     val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "tmpfs", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
@@ -1360,6 +1363,7 @@ private fun collectObservation(
         requiresReadOnlyMount = (readOnlyLinuxPaging || readOnlyDarwinPaging) && pageBackend != null,
         darwinNtfsMountIdentity = darwinMount.takeIf { filesystem == "ntfs" },
         darwinFatMountIdentity = darwinMount.takeIf { filesystem == "msdos" },
+        darwinHfsMountIdentity = darwinMount.takeIf { filesystem == "hfs" },
         fileBoundaryChecked = true,
     )
 

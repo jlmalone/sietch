@@ -23,6 +23,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     DARWIN_APFS("System", "__getdirentries64", 0x01100100),
     DARWIN_NTFS_READ_ONLY("System", "__getdirentries64", 0x01100100),
     DARWIN_FAT_READ_ONLY("System", "__getdirentries64", 0x01100100),
+    DARWIN_HFS_READ_ONLY("System", "__getdirentries64", 0x01100100),
     LINUX_EXT4_X64("c", "getdents64", 0x000B0000),
     LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000),
     LINUX_BTRFS_X64("c", "getdents64", 0x000B0000),
@@ -49,12 +50,14 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
         get() = when (this) {
             DARWIN_NTFS_READ_ONLY -> "ntfs"
             DARWIN_FAT_READ_ONLY -> "msdos"
+            DARWIN_HFS_READ_ONLY -> "hfs"
             else -> null
         }
     val isDarwin: Boolean get() = this == DARWIN_APFS || readOnlyDarwinFilesystem != null
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
-    val usesTerminalCursor: Boolean get() = isZfs || this == DARWIN_NTFS_READ_ONLY
+    val hasDarwinDirectoryHint: Boolean get() = this == DARWIN_NTFS_READ_ONLY || this == DARWIN_HFS_READ_ONLY
+    val usesTerminalCursor: Boolean get() = isZfs || hasDarwinDirectoryHint
 
     companion object {
         fun forFilesystem(os: String, filesystem: String, architecture: String): DirectoryPageBackend? =
@@ -62,6 +65,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os.startsWith("Mac") && filesystem == "apfs" -> DARWIN_APFS
                 os.startsWith("Mac") && filesystem == "ntfs" -> DARWIN_NTFS_READ_ONLY
                 os.startsWith("Mac") && filesystem == "msdos" -> DARWIN_FAT_READ_ONLY
+                os.startsWith("Mac") && filesystem == "hfs" -> DARWIN_HFS_READ_ONLY
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT2_X64
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT2_ARM64
                 os == "Linux" && filesystem == "tmpfs" && architecture in setOf("amd64", "x86_64") -> LINUX_TMPFS_X64
@@ -247,24 +251,24 @@ internal class NativeDirectoryPages private constructor(
 
     fun read(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
         val page = readRaw(offset) ?: return null
-        if (backend != DirectoryPageBackend.DARWIN_NTFS_READ_ONLY || page.first.next == Long.MAX_VALUE) return page
-        val position = ntfsPosition(page.first.next)
-        if (position <= offset) throw NativeCursorUnavailable("NTFS logical directory position did not advance")
+        if (!backend.hasDarwinDirectoryHint || page.first.next == Long.MAX_VALUE) return page
+        val position = darwinHintPosition(page.first.next)
+        if (position <= offset) throw NativeCursorUnavailable("Logical directory position did not advance")
         if (position != page.first.next) {
             // The upper bits can encode a transient directory hint. Only
             // preserve the logical position if both seeks expose the same page.
             val tagged = readRaw(page.first.next)
             val logical = readRaw(position)
             if (tagged?.first?.digest != logical?.first?.digest ||
-                tagged?.first?.next?.let(::ntfsPosition) != logical?.first?.next?.let(::ntfsPosition)
-            ) throw NativeCursorUnavailable("NTFS directory hint cannot be restored safely")
+                tagged?.first?.next?.let(::darwinHintPosition) != logical?.first?.next?.let(::darwinHintPosition)
+            ) throw NativeCursorUnavailable("Darwin directory hint cannot be restored safely")
         }
         return page.first.copy(next = position) to page.second
     }
 
-    private fun ntfsPosition(offset: Long): Long {
+    private fun darwinHintPosition(offset: Long): Long {
         if (offset == Long.MAX_VALUE) return offset
-        if (offset !in 0L..0xffffffffL) throw NativeCursorUnavailable("Unsupported NTFS directory offset")
+        if (offset !in 0L..0xffffffffL) throw NativeCursorUnavailable("Unsupported tagged directory offset")
         return offset and 0x03ffffffL
     }
 
@@ -295,8 +299,8 @@ internal class NativeDirectoryPages private constructor(
             if (!darwin || buffer.getInt(payloadLimit) and 1 != 0) return null
             throw NativeCursorUnavailable("Native directory returned no entries without confirming the end")
         }
-        val confirmedNtfsEnd = backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && buffer.getInt(payloadLimit) and 1 != 0
-        val rawNext = if (confirmedNtfsEnd) Long.MAX_VALUE else seek.invokeLong(arrayOf(descriptor, 0L, 1))
+        val confirmedDarwinEnd = backend.hasDarwinDirectoryHint && buffer.getInt(payloadLimit) and 1 != 0
+        val rawNext = if (confirmedDarwinEnd) Long.MAX_VALUE else seek.invokeLong(arrayOf(descriptor, 0L, 1))
         val names = mutableListOf<String>()
         val digest = MessageDigest.getInstance("SHA-256")
         var position = 0L
@@ -335,7 +339,7 @@ internal class NativeDirectoryPages private constructor(
         val next = if (backend.isZfs && rawNext == -1L) Long.MAX_VALUE else rawNext
         if (next < 0 || when {
                 backend.isZfs -> next == 0L || next == offset || rawNext == Long.MAX_VALUE
-                backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY -> false
+                backend.hasDarwinDirectoryHint -> false
                 else -> next <= offset
             }) throw NativeCursorUnavailable("Native directory position did not advance")
         return NativeDirectoryCursor(offset, next, HexFormat.of().formatHex(digest.digest())) to names
