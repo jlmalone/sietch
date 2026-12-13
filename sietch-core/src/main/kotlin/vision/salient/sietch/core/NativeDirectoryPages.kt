@@ -235,6 +235,24 @@ internal fun <T> withLinuxCatalogFile(
 }
 
 internal fun <T> withLinuxCatalogDirectory(path: Path, expected: LinuxScopedMetadata, read: (Path) -> T): T =
+    withValidatedLinuxCatalogDirectory(path, expected) { descriptor ->
+        read(Path.of("/proc", ProcessHandle.current().pid().toString(), "fd", descriptor.toString()))
+    }
+
+internal fun linuxCatalogChildAbsent(parent: Path, expected: LinuxScopedMetadata, name: Path): Boolean {
+    require(!name.isAbsolute && name.nameCount == 1 && name.toString() !in setOf("", ".", ".."))
+    return withValidatedLinuxCatalogDirectory(parent, expected) { descriptor ->
+        try {
+            // Only ENOENT proves absence. Other results can describe a present special entry.
+            linuxScopedMetadata(descriptor, name.toString(), 0x100, directory = false, reportPathErrors = true)
+            false
+        } catch (_: NoSuchFileException) {
+            true
+        }
+    }
+}
+
+private fun <T> withValidatedLinuxCatalogDirectory(path: Path, expected: LinuxScopedMetadata, read: (Int) -> T): T =
     withLinuxCatalogDescriptor(path) { descriptor ->
         fun validate() {
             if (linuxScopedMetadata(descriptor, "", 0x1000, directory = true) != expected) {
@@ -242,8 +260,7 @@ internal fun <T> withLinuxCatalogDirectory(path: Path, expected: LinuxScopedMeta
             }
         }
         validate()
-        val heldPath = Path.of("/proc", ProcessHandle.current().pid().toString(), "fd", descriptor.toString())
-        val result = read(heldPath)
+        val result = read(descriptor)
         validate()
         result
     }

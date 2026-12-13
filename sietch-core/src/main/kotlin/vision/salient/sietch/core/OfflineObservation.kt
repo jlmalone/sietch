@@ -946,12 +946,7 @@ private fun requireKnownFilesAccountedFor(
             held.mountId.toString() != mountScope?.substringAfterLast('/')
         ) throw DirectoryEvidenceChanged(parentRelative)
         try {
-            withLinuxCatalogDirectory(parent, held) { opened ->
-                if (!Files.readAttributes(opened, BasicFileAttributes::class.java).isDirectory) {
-                    throw DirectoryEvidenceChanged(parentRelative)
-                }
-                if (attributes(opened.resolve(path.fileName)) != null) throw DirectoryEvidenceChanged(parentRelative)
-            }
+            if (!linuxCatalogChildAbsent(parent, held, path.fileName)) throw DirectoryEvidenceChanged(parentRelative)
         } catch (failure: LinuxCatalogFileChanged) {
             throw DirectoryEvidenceChanged(parentRelative).apply { initCause(failure) }
         }
