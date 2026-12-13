@@ -65,6 +65,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
+    val isExt2: Boolean get() = this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
     val requiresDirectorySizeAtEnd: Boolean
         get() = isSquashfs || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
     val hasDarwinDirectoryHint: Boolean get() = this == DARWIN_NTFS_READ_ONLY || this == DARWIN_HFS_READ_ONLY
@@ -248,6 +249,10 @@ internal class NativeDirectoryPages private constructor(
     private val base = Memory(Long.SIZE_BYTES.toLong())
     private var ntfs3Started = false
     private var verifiedLinuxPosition: Long? = null
+    private val linuxPageSize by lazy {
+        NativeLibrary.getInstance(backend.library).getFunction("getpagesize").invokeInt(emptyArray())
+            .also { check(it > 0) { "Unable to determine the Linux directory page size" } }
+    }
 
     fun btrfsSnapshotIdentity(): BtrfsSnapshotRecord? {
         if (!backend.isBtrfs) return null
@@ -275,6 +280,16 @@ internal class NativeDirectoryPages private constructor(
 
     fun read(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
         val page = readRaw(offset) ?: return null
+        if (backend.isExt2 && page.first.next % linuxPageSize == 0L) {
+            // On ext2, a failed directory page can advance the offset even
+            // when getdents64 returns earlier entries instead of the error.
+            try {
+                readRaw(page.first.next - linuxPageSize)
+                if (readRaw(offset) != page) throw IOException("Ext2 directory page changed during verification")
+            } catch (failure: NativeCursorUnavailable) {
+                throw IOException("Unable to verify the ext2 directory page boundary", failure)
+            }
+        }
         if (!backend.hasDarwinDirectoryHint || page.first.next == Long.MAX_VALUE) return page
         val position = darwinHintPosition(page.first.next)
         if (position <= offset) throw NativeCursorUnavailable("Logical directory position did not advance")
