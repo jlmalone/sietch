@@ -283,7 +283,7 @@ private data class PublicationEvidence(
 
     fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
-            btrfsSnapshot != null && mountedBtrfsSnapshot(path, work) != btrfsSnapshot ||
+            btrfsSnapshot != null && (mountScope == null || mountedBtrfsSnapshot(path, mountScope, work) != btrfsSnapshot) ||
             zfsSnapshot != null && (mountScope == null || mountedZfsSnapshot(path, mountScope, work) != zfsSnapshot)
         ) throw TraversalChanged("Snapshot identity or generation changed")
     }
@@ -1126,12 +1126,16 @@ private fun collectObservation(
     val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("vfat", "msdos", "ntfs3")
     val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
-    val detectedScope = if (requiresMountScope || os == "Linux" && filesystem == "zfs") linuxMountScope(root) else null
+    val detectedScope = if (requiresMountScope || os == "Linux" && filesystem in setOf("btrfs", "zfs")) {
+        linuxMountScope(root)
+    } else null
     val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
-    val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null }
+    val btrfsSnapshot = if (filesystem == "btrfs" && detectedScope != null && store?.isReadOnly == true) {
+        mountedBtrfsSnapshot(root, detectedScope, work)
+    } else null
+    val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null || btrfsSnapshot != null }
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
-    val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
@@ -1307,13 +1311,13 @@ private fun linuxMountScope(path: Path): String? {
     }
 }
 
-private fun mountedBtrfsSnapshot(path: Path, work: ObservationWork): String? {
+private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: ObservationWork): String? {
     if (System.getProperty("os.name") != "Linux") return null
     work.check()
     val identity = try {
         val store = Files.getFileStore(path)
         if (store.type() != "btrfs" || !store.isReadOnly) return null
-        val mountScope = linuxMountScope(path) ?: return null
+        if (linuxMountScope(path) != mountScope) return null
         val backend = DirectoryPageBackend.forFilesystem("Linux", "btrfs", System.getProperty("os.arch")) ?: return null
         val mountTableLimit = 512 * 1024
         val mounts = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { it.readNBytes(mountTableLimit + 1) }
