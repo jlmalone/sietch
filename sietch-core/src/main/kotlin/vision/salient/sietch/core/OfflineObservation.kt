@@ -2239,9 +2239,10 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         }
     }
     try {
-        if (request.native) {
+        val linuxFind = System.getProperty("os.name") == "Linux" && Files.isExecutable(Path.of("/usr/bin/find"))
+        if (request.native || linuxFind) {
             ListingSpool(work).use { spool ->
-                if (spool.captureNative(path)) retain(spool)
+                if (spool.captureNative(path, linuxFind)) retain(spool)
             }
         } else {
             ListingSpool(work).use { spool ->
@@ -2286,16 +2287,18 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         return true
     }
 
-    fun captureNative(directory: Path): Boolean {
+    fun captureNative(directory: Path, linuxFind: Boolean): Boolean {
         check(size == 0L)
         work.check()
         val blocks = work.listingSpoolRemaining() / 512
         if (blocks == 0L) return false
         // POSIX sh applies the file limit to find itself. The shell is replaced
         // by find, so the owned process remains the only writer to the spool.
+        val find = listOf("/usr/bin/find") + (if (linuxFind) emptyList() else listOf("-x")) +
+            listOf(".", "-mindepth", "1", "-maxdepth", "1", "-print0")
         val process = ProcessBuilder(
             "/bin/sh", "-c", "ulimit -f \"\$1\" && shift && exec \"\$@\"", "sietch-listing", blocks.toString(),
-            "/usr/bin/find", "-x", ".", "-mindepth", "1", "-maxdepth", "1", "-print0",
+            *find.toTypedArray(),
         ).directory(directory.toFile()).redirectOutput(path.toFile())
             .redirectError(ProcessBuilder.Redirect.DISCARD).start()
         try {
