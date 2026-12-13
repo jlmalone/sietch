@@ -90,16 +90,17 @@ private fun linuxStatxMountId(path: Path, requestedId: Int): Long? {
     }
 }
 
-internal data class LinuxScopedFileMetadata(val mountId: Long, val device: Long, val size: Long, val fingerprint: String)
+internal data class LinuxScopedMetadata(val mountId: Long, val device: Long, val size: Long, val fingerprint: String)
 
-internal fun linuxScopedRegularFile(path: Path): LinuxScopedFileMetadata? {
+internal fun linuxScopedMetadata(path: Path, directory: Boolean = false): LinuxScopedMetadata? {
     val statx = linuxStatx ?: return null
     // STATX_TYPE | STATX_MTIME | STATX_CTIME | STATX_INO | STATX_SIZE | STATX_MNT_ID_UNIQUE.
     val requested = 0x43c1
+    val expectedType = if (directory) 0x4000 else 0x8000
     return Memory(256).use { stat ->
         stat.clear()
         if (statx.invokeInt(arrayOf(-100, path.toString(), 0x100, requested, stat)) != 0 ||
-            stat.getInt(0) and requested != requested || stat.getShort(0x1c).toInt() and 0xf000 != 0x8000
+            stat.getInt(0) and requested != requested || stat.getShort(0x1c).toInt() and 0xf000 != expectedType
         ) return null
         val major = stat.getInt(0x88).toLong() and 0xffffffffL
         val minor = stat.getInt(0x8c).toLong() and 0xffffffffL
@@ -120,7 +121,7 @@ internal fun linuxScopedRegularFile(path: Path): LinuxScopedFileMetadata? {
         val mountId = stat.getLong(0x90)
         val size = stat.getLong(0x28)
         if (mountId <= 0 || size < 0) return null
-        LinuxScopedFileMetadata(mountId, device, size, "$device:${stat.getLong(0x20)}:$ctime:$mtime")
+        LinuxScopedMetadata(mountId, device, size, "$device:${stat.getLong(0x20)}:$ctime:$mtime")
     }
 }
 

@@ -333,14 +333,16 @@ private data class PublicationEvidence(
         fun validateDirectory(directory: PublicationDirectory) {
             work.check()
             val path = publicationPath(root, directory.path)
-            if (!matchesScopedMount(path, mountScope)) {
-                throw DirectoryEvidenceChanged(directory.path)
-            }
             try {
+                val scoped = if (mountScope != null) linuxScopedMetadata(path, directory = true) else null
+                val matched = scoped != null && scoped.mountId.toString() == mountScope?.substringAfterLast('/') &&
+                    scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
+                if (!matched && (!matchesScopedMount(path, mountScope) || changeIndicators(path).fingerprint != directory.fingerprint)) {
+                    throw DirectoryEvidenceChanged(directory.path)
+                }
                 val ignoreFile = path.resolve(".sietchignore")
                 val actualIgnore = ignoreFingerprint(ignoreFile)
-                if (changeIndicators(path).fingerprint != directory.fingerprint ||
-                    actualIgnore != directory.ignoreFingerprint ||
+                if (actualIgnore != directory.ignoreFingerprint ||
                     actualIgnore != null && !matchesScopedMount(ignoreFile, mountScope)
                 ) throw DirectoryEvidenceChanged(directory.path)
             } catch (_: NoSuchFileException) {
@@ -660,7 +662,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         val path = publicationPath(root, file.path)
         val mountScope = pending.evidence.mountScope
         if (mountScope != null) {
-            val scoped = linuxScopedRegularFile(path)
+            val scoped = linuxScopedMetadata(path)
             if (scoped != null && scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
                 scoped.device.toString() == pending.evidence.device && scoped.fingerprint == file.fingerprint && scoped.size == file.size
             ) return
