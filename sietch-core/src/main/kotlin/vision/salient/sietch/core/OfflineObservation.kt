@@ -259,6 +259,7 @@ private data class PublicationEvidence(
     val btrfsSnapshot: String? = null,
     val mountScope: String? = null,
     val zfsSnapshot: String? = null,
+    val requiresReadOnlyMount: Boolean = false,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
 
@@ -282,6 +283,9 @@ private data class PublicationEvidence(
         ) throw TraversalChanged("Root identity changed during scan")
         if (mountScope != null && linuxMountScope(root) != mountScope) {
             throw TraversalChanged("Removable filesystem was remounted during scan")
+        }
+        if (requiresReadOnlyMount && !Files.getFileStore(root).isReadOnly) {
+            throw TraversalChanged("Enrolled filesystem is no longer mounted read-only")
         }
         return root
     }
@@ -1012,7 +1016,8 @@ private fun collectObservation(
     val os = System.getProperty("os.name")
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
-    val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs")
+    val linuxFat = os == "Linux" && filesystem in setOf("vfat", "msdos")
+    val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs") || linuxFat && store?.isReadOnly == true
     val detectedScope = if (requiresMountScope || os == "Linux" && filesystem == "zfs") linuxMountScope(root) else null
     val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
     val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null }
@@ -1022,6 +1027,7 @@ private fun collectObservation(
     enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
+        (linuxFat && store?.isReadOnly != true) ||
         (filesystem == "zfs" && zfsSnapshot == null) ||
         (os.startsWith("Mac") && filesystem == "ntfs" && store?.isReadOnly != true)
     ) null else {
@@ -1150,6 +1156,7 @@ private fun collectObservation(
         btrfsSnapshot = btrfsSnapshot,
         mountScope = mountScope,
         zfsSnapshot = zfsSnapshot,
+        requiresReadOnlyMount = linuxFat && pageBackend != null,
     )
 
     work.check()

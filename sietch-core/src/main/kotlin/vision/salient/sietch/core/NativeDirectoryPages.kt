@@ -26,6 +26,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_XFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_ZFS_X64("c", "getdents64", 0x000B0000),
     LINUX_ZFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_FAT_X64("c", "getdents64", 0x000B0000),
+    LINUX_FAT_ARM64("c", "getdents64", 0x0008C000),
     LINUX_EXFAT_X64("c", "getdents64", 0x000B0000),
     LINUX_EXFAT_ARM64("c", "getdents64", 0x0008C000);
 
@@ -47,6 +49,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "xfs" && architecture in setOf("aarch64", "arm64") -> LINUX_XFS_ARM64
                 os == "Linux" && filesystem == "zfs" && architecture in setOf("amd64", "x86_64") -> LINUX_ZFS_X64
                 os == "Linux" && filesystem == "zfs" && architecture in setOf("aarch64", "arm64") -> LINUX_ZFS_ARM64
+                os == "Linux" && filesystem in setOf("vfat", "msdos") && architecture in setOf("amd64", "x86_64") -> LINUX_FAT_X64
+                os == "Linux" && filesystem in setOf("vfat", "msdos") && architecture in setOf("aarch64", "arm64") -> LINUX_FAT_ARM64
                 os == "Linux" && filesystem == "exfat" && architecture in setOf("amd64", "x86_64") -> LINUX_EXFAT_X64
                 os == "Linux" && filesystem == "exfat" && architecture in setOf("aarch64", "arm64") -> LINUX_EXFAT_ARM64
                 else -> null

@@ -114,6 +114,9 @@ and boot. After a remount, it starts a new traversal and rehashes files before
 reusing their results.
 [Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
 
+Read-only Linux FAT mounts with unique mount IDs can also resume native
+directory paging. Writable FAT mounts use portable enumeration.
+
 Read-only Btrfs snapshot validation also binds its saved progress to the
 mount and boot on kernels that provide a unique mount ID. A remount on those
 kernels requires fresh validation of the snapshot.
