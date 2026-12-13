@@ -666,10 +666,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 } while (deleted > 0)
             }
         }
-        rewindAncestors(path, check, listingTables)
+        rewindAncestors(path, listingTables, check)
     }
 
-    private fun rewindAncestors(path: String, check: () -> Unit, listingTables: List<String> = emptyList()) {
+    private fun rewindAncestors(path: String, listingTables: List<String> = emptyList(), check: () -> Unit) {
         var ancestor = path.substringBeforeLast('/', "")
         connection.prepareStatement("UPDATE traversal_directories SET complete=0, listing_offset=0 WHERE path=?").use { rewind ->
             do {
