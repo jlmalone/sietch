@@ -293,7 +293,7 @@ private fun collectObservation(
         }
     }
     try {
-        if (nativeWalk) walkNative(root, visitor, work) else Files.walkFileTree(root, visitor)
+        if (nativeWalk) walkNative(root, root, visitor, work, enumeration) else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
         if (nativeWalk || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
@@ -324,14 +324,37 @@ private fun collectObservation(
     )
 }
 
-private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork) {
+private fun walkNative(
+    root: Path, path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork,
+    enumeration: EnumerationCheckpoint?,
+) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     if (!attrs.isDirectory) {
         visitor.visitFile(path, attrs)
         return
     }
+    val identity = changeIndicators(path).first
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
+    val relative = root.relativize(path).toString()
+    val cached = enumeration?.nativeListing(relative, identity)
+    val listing = cached ?: readNativeListing(path, work)
+    if (changeIndicators(path).first != identity) throw IOException("Directory changed during native enumeration")
+    val names = listing.decodeToString(throwOnInvalidSequence = true)
+    val children = if (names.isEmpty()) emptyList() else {
+        if (!names.endsWith('\u0000')) throw IOException("Incomplete native directory listing")
+        names.dropLast(1).split('\u0000').map { name ->
+            val child = Path.of(name)
+            if (child.parent != path) throw IOException("Native directory entry escaped its parent")
+            child
+        }
+    }
+    if (cached == null) enumeration?.recordNativeListing(relative, identity, listing)
+    for (child in children) walkNative(root, child, visitor, work, enumeration)
+    visitor.postVisitDirectory(path, null)
+}
+
+private fun readNativeListing(path: Path, work: ObservationWork): ByteArray {
     val listingMillis = work.nativeListingMillis()
     val process = ProcessBuilder(
         "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
@@ -341,27 +364,18 @@ private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>, work: Obser
         override fun run() { process.destroyForcibly() }
     }, listingMillis)
     val limit = 8 * 1024 * 1024
-    val names = try {
+    return try {
         val bytes = process.inputStream.use { it.readNBytes(limit + 1) }
         if (bytes.size > limit || !process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
             process.exitValue() != 0
         )
             throw IOException("Native directory enumeration did not complete")
         work.check()
-        bytes.decodeToString(throwOnInvalidSequence = true)
+        bytes
     } finally {
         timer.cancel()
         if (process.isAlive) process.destroyForcibly()
     }
-    if (names.isNotEmpty()) {
-        if (!names.endsWith('\u0000')) throw IOException("Incomplete native directory listing")
-        for (name in names.dropLast(1).split('\u0000')) {
-            val child = Path.of(name)
-            if (child.parent != path) throw IOException("Native directory entry escaped its parent")
-            walkNative(child, visitor, work)
-        }
-    }
-    visitor.postVisitDirectory(path, null)
 }
 
 private fun hashObservedFile(
