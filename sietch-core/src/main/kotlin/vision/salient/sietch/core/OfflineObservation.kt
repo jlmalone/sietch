@@ -521,21 +521,34 @@ private fun assemblyFileKey(path: Path): String {
 
 private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpoint: EnumerationCheckpoint, work: ObservationWork) {
     seed.evidence.requireTraversal(checkpoint)
-    val start = if (Files.isRegularFile(files.assemblyCursor, NOFOLLOW_LINKS)) {
-        readPublicationFile(files.assemblyCursor, AssemblyCursor.serializer(), work)
-    } else {
+    val saved = if (Files.isRegularFile(files.assemblyCursor, NOFOLLOW_LINKS) && Files.size(files.assemblyCursor) <= 16_384) {
+        try {
+            readPublicationFile(files.assemblyCursor, AssemblyCursor.serializer(), work)
+        } catch (_: SerializationException) {
+            null
+        } catch (_: NoSuchFileException) {
+            null
+        }
+    } else null
+    val reusable = saved?.takeIf {
+        it.rows in 0..seed.fileCount && (it.lastPath == null) == (it.rows == 0) &&
+            it.observationBytes > 0 && it.indexBytes >= 0 && (it.indexBytes == 0L) == (it.rows == 0) &&
+            Files.isRegularFile(files.observation, NOFOLLOW_LINKS) && Files.isRegularFile(files.fileIndex, NOFOLLOW_LINKS) &&
+            it.observationKey == assemblyFileKey(files.observation) && it.indexKey == assemblyFileKey(files.fileIndex) &&
+            it.observationBytes <= Files.size(files.observation) && it.indexBytes <= Files.size(files.fileIndex)
+    }
+    val start = reusable ?: run {
         val header = Json.encodeToString(RootObservation.serializer(), seed.header)
         if (!header.endsWith("\"files\":[]}") || seed.fileCount < 0) throw TraversalChanged("Invalid catalog assembly header")
+        // The seed and completed traversal are still authoritative. Only the
+        // spool and its cursor need rebuilding when those files are damaged.
+        Files.deleteIfExists(files.assemblyCursor)
         val prefix = header.removeSuffix("[]}") + "["
         replaceObservation(files.observation, prefix)
         replaceObservation(files.fileIndex, "")
         AssemblyCursor(assemblyFileKey(files.observation), assemblyFileKey(files.fileIndex), 0, null, Files.size(files.observation), 0)
             .also { replaceObservation(files.assemblyCursor, Json.encodeToString(AssemblyCursor.serializer(), it)) }
     }
-    if (start.rows !in 0..seed.fileCount || (start.lastPath == null) != (start.rows == 0) ||
-        start.observationBytes < 0 || start.indexBytes < 0 ||
-        start.observationKey != assemblyFileKey(files.observation) || start.indexKey != assemblyFileKey(files.fileIndex)
-    ) throw TraversalChanged("Catalog assembly state no longer matches its candidate")
     var cursor = start
     FileChannel.open(files.observation, WRITE, NOFOLLOW_LINKS).use { observation ->
         FileChannel.open(files.fileIndex, WRITE, NOFOLLOW_LINKS).use { index ->
