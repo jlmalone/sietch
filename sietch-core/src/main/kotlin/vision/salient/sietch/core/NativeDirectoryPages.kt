@@ -146,18 +146,30 @@ internal data class LinuxScopedMetadata(
     val mountId: Long, val device: Long, val size: Long, val fingerprint: String, val verity: Boolean,
 )
 
-internal fun linuxScopedMetadata(path: Path, directory: Boolean = false): LinuxScopedMetadata? =
-    linuxScopedMetadata(-100, path.toString(), 0x100, directory)
+internal fun linuxScopedMetadata(
+    path: Path, directory: Boolean = false, reportPathErrors: Boolean = false,
+): LinuxScopedMetadata? =
+    linuxScopedMetadata(-100, path.toString(), 0x100, directory, reportPathErrors)
 
-private fun linuxScopedMetadata(descriptor: Int, path: String, flags: Int, directory: Boolean): LinuxScopedMetadata? {
+private fun linuxScopedMetadata(
+    descriptor: Int, path: String, flags: Int, directory: Boolean, reportPathErrors: Boolean = false,
+): LinuxScopedMetadata? {
     val statx = linuxStatx ?: return null
     // STATX_TYPE | STATX_MTIME | STATX_CTIME | STATX_INO | STATX_SIZE | STATX_MNT_ID_UNIQUE.
     val requested = 0x43c1
     val expectedType = if (directory) 0x4000 else 0x8000
     return Memory(256).use { stat ->
         stat.clear()
-        if (statx.invokeInt(arrayOf(descriptor, path, flags, requested, stat)) != 0 ||
-            stat.getInt(0) and requested != requested || stat.getShort(0x1c).toInt() and 0xf000 != expectedType
+        if (statx.invokeInt(arrayOf(descriptor, path, flags, requested, stat)) != 0) {
+            if (reportPathErrors) {
+                when (Native.getLastError()) {
+                    1, 13 -> throw AccessDeniedException(path)
+                    2 -> throw NoSuchFileException(path)
+                }
+            }
+            return null
+        }
+        if (stat.getInt(0) and requested != requested || stat.getShort(0x1c).toInt() and 0xf000 != expectedType
         ) return null
         val major = stat.getInt(0x88).toLong() and 0xffffffffL
         val minor = stat.getInt(0x8c).toLong() and 0xffffffffL

@@ -955,16 +955,13 @@ private fun <T> readValidationProgress(path: Path, serializer: KSerializer<T>, w
     }
 
 private fun ignoreIndicators(path: Path, scope: String?, directory: String): ChangeIndicators? {
-    val scoped = if (scope == null) null else linuxScopedMetadata(path)
     val indicators = try {
-        if (scoped != null) {
-            if (scoped.mountId.toString() != scope?.substringAfterLast('/')) throw DirectoryEvidenceChanged(directory)
-            ChangeIndicators(scoped.fingerprint, scoped.size, scoped.device)
+        if (scope == null) {
+            changeIndicators(path, regularOnly = true)
         } else {
-            // Distinguish an absent ignore file from an incomplete scoped read.
-            val fallback = changeIndicators(path, regularOnly = true)
-            if (scope != null) throw DirectoryEvidenceChanged(directory)
-            fallback
+            val scoped = linuxScopedMetadata(path, reportPathErrors = true) ?: throw DirectoryEvidenceChanged(directory)
+            if (scoped.mountId.toString() != scope.substringAfterLast('/')) throw DirectoryEvidenceChanged(directory)
+            ChangeIndicators(scoped.fingerprint, scoped.size, scoped.device)
         }
     } catch (_: NoSuchFileException) {
         return null
