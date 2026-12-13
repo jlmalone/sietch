@@ -772,7 +772,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(2, identity)
             it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else return null }
         }
-        if (bytes !in 1..LISTING_LIMIT) throw IOException("Invalid cached directory listing size")
+        if (bytes !in 1..LISTING_LIMIT) throw DirectoryEvidenceChanged(path, "Invalid cached directory listing size")
         noteListing(path)
         return object : InputStream() {
             private var position = 0L
@@ -784,12 +784,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     it.setString(1, path)
                     it.setLong(2, position / PAGE_BYTES)
                     it.executeQuery().use { rows ->
-                        if (!rows.next()) throw IOException("Cached directory listing page is missing")
+                        if (!rows.next()) throw DirectoryEvidenceChanged(path, "Cached directory listing page is missing")
                         rows.getBytes(1)
                     }
                 }
                 if (page.size.toLong() != minOf(PAGE_BYTES.toLong(), bytes - position)) {
-                    throw IOException("Cached directory listing page has an invalid size")
+                    throw DirectoryEvidenceChanged(path, "Cached directory listing page has an invalid size")
                 }
                 position += page.size
                 current = page.inputStream()

@@ -268,6 +268,7 @@ internal class DirectoryEvidenceChanged(
 ) : TraversalChanged(message)
 
 private class UnsupportedObservationEntry : IOException("Unsupported file type")
+private class InvalidDirectoryListing(message: String, cause: Exception? = null) : IOException(message, cause)
 
 private class DirectoryBatchEvidenceChanged(val relativeDirectories: List<String>) :
     TraversalChanged("Directory membership or ignore evidence changed")
@@ -1922,10 +1923,15 @@ private fun walkListed(
         }
     }
     fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
-        visitListingRecords(input, work, offset) { record, start, end, nextOffset ->
-            val child = checkedListedChild(path, record.decodeToString(start, end, throwOnInvalidSequence = true))
-            walkChild(child, uncached = !persisted)
-            if (persisted) enumeration?.advanceDirectory(relative, nextOffset)
+        try {
+            visitListingRecords(input, work, offset) { record, start, end, nextOffset ->
+                val child = decodeListedChild(path, record, start, end)
+                walkChild(child, uncached = !persisted)
+                if (persisted) enumeration?.advanceDirectory(relative, nextOffset)
+            }
+        } catch (invalid: InvalidDirectoryListing) {
+            if (!persisted) throw invalid
+            throw DirectoryEvidenceChanged(relative, "Invalid cached directory listing").apply { initCause(invalid) }
         }
     }
     fun visitStreamedListing(
@@ -2076,7 +2082,7 @@ private fun walkListed(
                 throw IOException("Directory entry escaped its parent")
             }
             accept(record, start + 2, end) {
-                checkedListedChild(path, record.decodeToString(start, end, throwOnInvalidSequence = true))
+                decodeListedChild(path, record, start, end)
             }
         }
     }
@@ -2130,7 +2136,7 @@ private fun walkListed(
             visitListing(it, persisted = true, offset = checkpoint.offset)
         }
     } else if (checkpoint.offset != 0L) {
-        throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
+        throw DirectoryEvidenceChanged(relative, "Cached listing needed by a traversal cursor is unavailable")
     } else if (pageBackend != null && enumeration != null && tryNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native && enumeration?.streamsNativeListing(relative) == true) {
@@ -2418,11 +2424,19 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
     }
 }
 
+private fun decodeListedChild(parent: Path, record: ByteArray, start: Int, end: Int): Path = try {
+    checkedListedChild(parent, record.decodeToString(start, end, throwOnInvalidSequence = true))
+} catch (error: java.nio.charset.CharacterCodingException) {
+    throw InvalidDirectoryListing("Invalid UTF-8 in directory listing", error)
+} catch (error: java.nio.file.InvalidPathException) {
+    throw InvalidDirectoryListing("Invalid path in directory listing", error)
+}
+
 private fun checkedListedChild(parent: Path, name: String): Path {
     val child = if (name.startsWith("./")) {
         val basename = name.substring(2)
         if (basename.isEmpty() || '/' in basename || basename == "." || basename == "..") {
-            throw IOException("Directory entry escaped its parent")
+            throw InvalidDirectoryListing("Directory entry escaped its parent")
         }
         parent.resolve(basename)
     } else {
@@ -2430,7 +2444,7 @@ private fun checkedListedChild(parent: Path, name: String): Path {
         Path.of(name)
     }
     if (child.parent != parent || child.fileName.toString() in setOf(".", "..")) {
-        throw IOException("Directory entry escaped its parent")
+        throw InvalidDirectoryListing("Directory entry escaped its parent")
     }
     return child
 }
@@ -2438,13 +2452,13 @@ private fun checkedListedChild(parent: Path, name: String): Path {
 // The visitor consumes the byte range synchronously before the buffer is reused.
 private fun visitListingRecords(input: InputStream, work: ObservationWork,
                                 offset: Long, visit: (ByteArray, Int, Int, Long) -> Unit) {
-    if (offset < 0) throw TraversalChanged("Invalid directory listing cursor")
+    if (offset < 0) throw InvalidDirectoryListing("Invalid directory listing cursor")
     if (offset > 0) {
         try {
             input.skipNBytes(offset - 1)
-            if (input.read() != 0) throw TraversalChanged("Directory listing cursor is between entries")
+            if (input.read() != 0) throw InvalidDirectoryListing("Directory listing cursor is between entries")
         } catch (_: EOFException) {
-            throw TraversalChanged("Directory listing cursor exceeds the cached listing")
+            throw InvalidDirectoryListing("Directory listing cursor exceeds the cached listing")
         }
     }
     var position = offset
@@ -2472,11 +2486,11 @@ private fun visitListingRecords(input: InputStream, work: ObservationWork,
         appendListingNameBytes(name, buffer, start, count - start)
         position += count
     }
-    if (name.size() != 0) throw IOException("Incomplete directory listing")
+    if (name.size() != 0) throw InvalidDirectoryListing("Incomplete directory listing")
 }
 
 private fun appendListingNameBytes(name: ByteArrayOutputStream, buffer: ByteArray, offset: Int, length: Int) {
-    if (name.size() + length > 1024 * 1024) throw IOException("Directory entry exceeds path budget")
+    if (name.size() + length > 1024 * 1024) throw InvalidDirectoryListing("Directory entry exceeds path budget")
     name.write(buffer, offset, length)
 }
 
