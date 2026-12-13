@@ -2311,11 +2311,56 @@ private fun walkListed(
             }
         }
     }
+    fun matchingCachedOffset(input: InputStream, prefix: EnumerationCheckpoint.ListingPrefix): Long {
+        val digest = SHA256Digest()
+        var entries = 0L
+        var matchedOffset = 0L
+        var supported = true
+        visitListingRecords(input, work, offset = 0, stop = { !supported || entries == prefix.entries }) { record, start, end, next ->
+            if (end - start <= 2 || record[start] != '.'.code.toByte() || record[start + 1] != '/'.code.toByte()) {
+                supported = false
+            } else {
+                digest.update(record, start + 2, end - start - 2)
+                digest.update(0.toByte())
+                entries++
+                if (entries == prefix.entries) {
+                    val observed = ByteArray(digest.digestSize)
+                    digest.doFinal(observed, 0)
+                    if (observed.contentEquals(prefix.digest)) matchedOffset = next
+                }
+            }
+        }
+        return matchedOffset
+    }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
-        cached.use {
+        val state = requireNotNull(enumeration)
+        val prefix = if (resumed && checkpoint.offset == 0L && state.streamsNativeListing(relative)) {
+            listOfNotNull(state.listingPrefix(relative, native = false), state.listingPrefix(relative, native = true))
+                .filter { it.entries > 0 && it.digest.size == 32 }
+                .maxByOrNull { it.entries }
+        } else null
+        if (prefix == null) {
+            cached.use {
+                checkDirectory()
+                visitListing(it, persisted = true, offset = checkpoint.offset)
+            }
+        } else {
+            val offset = cached.use {
+                checkDirectory()
+                try {
+                    matchingCachedOffset(it, prefix)
+                } catch (invalid: InvalidDirectoryListing) {
+                    throw DirectoryEvidenceChanged(relative, "Invalid cached directory listing").apply { initCause(invalid) }
+                }
+            }
             checkDirectory()
-            visitListing(it, persisted = true, offset = checkpoint.offset)
+            val listing = state.listing(relative, identity)
+                ?: throw DirectoryEvidenceChanged(relative, "Cached directory listing is unavailable")
+            listing.use {
+                if (offset > 0) state.advanceDirectory(relative, offset)
+                visitListing(it, persisted = true, offset = offset)
+            }
         }
     } else if (checkpoint.offset != 0L) {
         throw DirectoryEvidenceChanged(relative, "Cached listing needed by a traversal cursor is unavailable")
@@ -2610,8 +2655,8 @@ private fun checkedListedChild(parent: Path, name: String): Path {
 }
 
 // The visitor consumes the byte range synchronously before the buffer is reused.
-private fun visitListingRecords(input: InputStream, work: ObservationWork,
-                                offset: Long, visit: (ByteArray, Int, Int, Long) -> Unit) {
+private fun visitListingRecords(input: InputStream, work: ObservationWork, offset: Long,
+                                stop: () -> Boolean = { false }, visit: (ByteArray, Int, Int, Long) -> Unit) {
     if (offset < 0) throw InvalidDirectoryListing("Invalid directory listing cursor")
     if (offset > 0) {
         try {
@@ -2641,6 +2686,7 @@ private fun visitListingRecords(input: InputStream, work: ObservationWork,
                 visit(record, 0, record.size, nextOffset)
                 name.reset()
             }
+            if (stop()) return
             start = index + 1
         }
         appendListingNameBytes(name, buffer, start, count - start)
