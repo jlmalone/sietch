@@ -1591,6 +1591,21 @@ fun matchesMountedApfsSnapshot(path: Path, expectedUuid: String): Boolean {
     return mountedApfsSnapshot(path, work)?.substringBefore('/')?.equals(expectedUuid, ignoreCase = true) == true
 }
 
+/** Resolve an already mounted APFS snapshot by its enrolled UUID. */
+fun findMountedApfsSnapshot(expectedUuid: UUID): Path? {
+    if (!System.getProperty("os.name").startsWith("Mac")) return null
+    val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), Path.of("/"))
+    val inventory = readDiskutilProperties(work, "apfs", "list", "-plist")?.plistFields() ?: return null
+    val selected = mountedApfsSnapshotRecords(inventory).filter { record ->
+        record["SnapshotUUID"]?.textContent.equals(expectedUuid.toString(), ignoreCase = true)
+    }.singleOrNull() ?: return null
+    val path = selected["SnapshotMountPoint"]?.textContent?.let { Path.of(it) } ?: return null
+    if (!path.isAbsolute || path.normalize() != path || !Files.isDirectory(path, NOFOLLOW_LINKS) || path.toRealPath() != path) {
+        return null
+    }
+    return path.takeIf { darwinSnapshotMount(it)?.mountPoint == it }
+}
+
 /** Read ordering evidence for an already mounted, explicitly selected APFS snapshot. */
 fun mountedApfsSnapshotTransaction(path: Path, expectedUuid: String): ULong? {
     val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
@@ -1646,14 +1661,17 @@ private fun mountedSnapshotUuid(work: ObservationWork, mount: DarwinSnapshotMoun
     val name = mount.source.substringBeforeLast('@', "")
     if (name.isEmpty()) return null
     val inventory = readDiskutilProperties(work, "apfs", "list", "-plist")?.plistFields() ?: return null
-    return inventory["Containers"]?.plistChildren("dict").orEmpty().flatMap { container ->
-        container.plistFields()["Volumes"]?.plistChildren("dict").orEmpty()
-    }.filter { it.plistFields()["DeviceIdentifier"]?.textContent == parent }.flatMap { volume ->
-        volume.plistFields()["MountedSnapshots"]?.plistChildren("dict").orEmpty()
-    }.map { it.plistFields() }.filter {
+    return mountedApfsSnapshotRecords(inventory, parent).filter {
         it["SnapshotMountPoint"]?.textContent == mount.mountPoint.toString() && it["SnapshotName"]?.textContent == name
     }.singleOrNull()?.get("SnapshotUUID")?.textContent
 }
+
+private fun mountedApfsSnapshotRecords(inventory: Map<String, Element>, device: String? = null) =
+    inventory["Containers"]?.plistChildren("dict").orEmpty().asSequence().flatMap { container ->
+        container.plistFields()["Volumes"]?.plistChildren("dict").orEmpty()
+    }.map { it.plistFields() }.filter { device == null || it["DeviceIdentifier"]?.textContent == device }.flatMap { volume ->
+        volume["MountedSnapshots"]?.plistChildren("dict").orEmpty()
+    }.map { it.plistFields() }
 
 private fun Element.plistChildren(tag: String? = null): List<Element> =
     (0 until childNodes.length).mapNotNull { childNodes.item(it) as? Element }

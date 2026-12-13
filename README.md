@@ -95,14 +95,17 @@ roots containing nested mounts. Sietch uses an existing mount.
 [APFS snapshots](https://support.apple.com/en-ca/guide/disk-utility/dskuf82354dc/mac)
 
 To pin one mounted macOS snapshot in `sietch observe`, give it a new
-`rootId` and set `snapshotUuid` and the absolute `mountPath` in the enrollment.
+`rootId` and set `snapshotUuid` in the enrollment. Set the absolute
+`mountPath` to pin the attachment location, or omit it to resolve one
+already mounted snapshot by its UUID.
 Use the filesystem and partition identifiers reported for that mounted
 snapshot. Keep the snapshot catalog separate from the live-volume catalog.
 Sietch stores the binding beside the catalog and rejects a later attempt to
 reuse that root ID for a different snapshot.
 For successive snapshots of one APFS volume, enroll a new `rootId` and set
 `apfsSnapshotSeries` to `true`. Keep the enrolled volume UUID and update the
-selected snapshot UUID and mount path when advancing. Sietch accepts a retry
+selected snapshot UUID when advancing. Update the mount path if it was
+pinned and the attachment location changed. Sietch accepts a retry
 or a newer snapshot transaction reported by `diskutil`, and keeps the previous
 catalog until the selected snapshot validates.
 On macOS APFS roots and Linux ext4 or Btrfs roots on x86-64 or arm64, Sietch can save the

@@ -18,6 +18,7 @@ import vision.salient.sietch.core.mountedLinuxBtrfsSeriesSnapshot
 import java.nio.channels.FileChannel
 import vision.salient.sietch.core.observeRootSummary
 import vision.salient.sietch.core.mountedLinuxZfsSnapshotIdentity
+import vision.salient.sietch.core.findMountedApfsSnapshot
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
@@ -82,8 +83,8 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         val linux = os == "Linux"
         require(!enrollment.requireVerityFiles || linux) { "Sealed file validation requires Linux" }
         enrollment.snapshotUuid?.let { uuid ->
-            require(os.startsWith("Mac") && isCanonicalUuid(uuid) && enrollment.mountPath != null) {
-                "An APFS snapshot enrollment requires its UUID and mounted path on macOS"
+            require(os.startsWith("Mac") && isCanonicalUuid(uuid)) {
+                "An APFS snapshot enrollment requires its UUID on macOS"
             }
         }
         require(!enrollment.apfsSnapshotSeries || enrollment.snapshotUuid != null && isCanonicalUuid(enrollment.volumeUuid)) {
@@ -393,6 +394,13 @@ private fun findEnrolledMount(enrollment: Enrollment): Path {
         require(path.isAbsolute && path == path.toRealPath() && Files.isDirectory(path, NOFOLLOW_LINKS) &&
             matchesEnrollment(path, enrollment)
         ) { "Enrolled mount path is unavailable or does not match the volume" }
+        return path
+    }
+    enrollment.snapshotUuid?.let { uuid ->
+        val path = findMountedApfsSnapshot(UUID.fromString(uuid))
+        require(path != null && matchesEnrollment(path, enrollment)) {
+            "Enrolled APFS snapshot mount is unavailable, ambiguous, or has a different volume identity"
+        }
         return path
     }
     val candidates = Files.list(Path.of("/Volumes")).use { mounts ->
