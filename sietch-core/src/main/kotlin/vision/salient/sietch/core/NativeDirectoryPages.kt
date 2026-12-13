@@ -193,10 +193,12 @@ private fun linuxCatalogNoFollowFlag(): Int? = when (System.getProperty("os.arch
 internal fun linuxDescriptorHashingAvailable(): Boolean =
     System.getProperty("os.name") == "Linux" && linuxCatalogNoFollowFlag() != null
 
-internal fun withLinuxCatalogFile(
+internal class LinuxCatalogFileChanged : IOException("Opened file no longer matches the enrolled source")
+
+internal fun <T> withLinuxCatalogFile(
     path: Path, mountId: Long, fingerprint: String, size: Long, requireVerity: Boolean,
-    read: (FileChannel, () -> Unit) -> Unit,
-) {
+    read: (FileChannel, () -> Unit) -> T,
+): T {
     val noFollow = linuxCatalogNoFollowFlag() ?: throw IOException("File descriptor validation is unavailable on this architecture")
     val library = NativeLibrary.getInstance("c")
     val close = library.getFunction("close")
@@ -214,10 +216,10 @@ internal fun withLinuxCatalogFile(
             val attributes = linuxScopedMetadata(descriptor, "", 0x1000, directory = false)
             if (attributes == null || (requireVerity && !attributes.verity) || attributes.mountId != mountId ||
                 attributes.fingerprint != fingerprint || attributes.size != size
-            ) throw IOException("Opened file no longer matches the enrolled source")
+            ) throw LinuxCatalogFileChanged()
         }
         validate()
-        FileChannel.open(Path.of("/proc/self/fd/$descriptor"), READ).use { read(it, ::validate) }
+        return FileChannel.open(Path.of("/proc/self/fd/$descriptor"), READ).use { read(it, ::validate) }
     } finally {
         close.invokeInt(arrayOf(descriptor))
     }

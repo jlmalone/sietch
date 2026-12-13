@@ -974,7 +974,20 @@ private fun ignoreEvidence(indicators: ChangeIndicators, bytes: ByteArray): Stri
 private fun readIgnoreRuleBytes(
     path: Path, before: ChangeIndicators, scope: String?, directory: String, work: ObservationWork,
 ): ByteArray {
-    val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readNBytes(MAX_IGNORE_FILE_BYTES + 1) }
+    val bytes = if (scope != null && linuxDescriptorHashingAvailable()) {
+        val mountId = scope.substringAfterLast('/').toLong()
+        try {
+            withLinuxCatalogFile(path, mountId, before.fingerprint, before.size, requireVerity = false) { input, verify ->
+                val contents = Channels.newInputStream(input).readNBytes(MAX_IGNORE_FILE_BYTES + 1)
+                verify()
+                contents
+            }
+        } catch (failure: LinuxCatalogFileChanged) {
+            throw DirectoryEvidenceChanged(directory).apply { initCause(failure) }
+        }
+    } else {
+        Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readNBytes(MAX_IGNORE_FILE_BYTES + 1) }
+    }
     work.check()
     if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.size ||
         before != ignoreIndicators(path) || !matchesScopedMount(path, scope)
