@@ -2461,8 +2461,14 @@ private fun walkListed(
                 persisted = retained ||
                     enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
                 checkDirectory()
-                if (persisted) visitListing(spill.rewind(), persisted = true)
-                else visitUncachedListing(spill.rewind(), nativeNames = false)
+                if (persisted) {
+                    // Child captures can use this allowance once the listing has a durable owner.
+                    spill.close()
+                    spool = null
+                    val listing = enumeration?.listing(relative, identity)
+                        ?: throw DirectoryEvidenceChanged(relative, "Persisted directory listing is unavailable")
+                    listing.use { visitListing(it, persisted = true) }
+                } else visitUncachedListing(spill.rewind(), nativeNames = false)
             } else {
                 buffered?.toByteArray()?.let { listing ->
                     persisted = enumeration?.recordListing(relative, identity, listing) == true
