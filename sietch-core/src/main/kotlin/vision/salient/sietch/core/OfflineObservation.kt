@@ -444,10 +444,10 @@ private data class PublicationEvidence(
                     throw DirectoryEvidenceChanged(directory.path)
                 }
                 val ignoreFile = path.resolve(".sietchignore")
-                val actualIgnore = ignoreIndicators(ignoreFile)
+                val actualIgnore = ignoreIndicators(ignoreFile, mountScope, directory.path)
                 val savedMetadata = directory.ignoreFingerprint?.substringBefore(IGNORE_DIGEST_SEPARATOR)
                 if (actualIgnore?.ignoreMetadata() != savedMetadata ||
-                    actualIgnore != null && (actualIgnore.device.toString() != device || !matchesScopedMount(ignoreFile, mountScope))
+                    actualIgnore != null && actualIgnore.device.toString() != device
                 ) throw DirectoryEvidenceChanged(directory.path)
                 if (actualIgnore != null) {
                     requireApfsAttachment(ignoreFile)
@@ -921,7 +921,7 @@ private fun requireKnownFilesAccountedFor(
             ) throw TraversalChanged("Nested mount prevents verification of an omitted file")
             val ignoreFile = directory.resolve(".sietchignore")
             val relativeDirectory = root.relativize(directory).toString()
-            ignoreIndicators(ignoreFile)?.let { indicators ->
+            ignoreIndicators(ignoreFile, mountScope, relativeDirectory)?.let { indicators ->
                 if (indicators.device.toString() != pending.evidence.device) throw TraversalChanged("Nested ignore-rule mount")
                 val bytes = readIgnoreRuleBytes(ignoreFile, indicators, mountScope, relativeDirectory, work)
                 rules.push(SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() }))
@@ -954,9 +954,18 @@ private fun <T> readValidationProgress(path: Path, serializer: KSerializer<T>, w
         null
     }
 
-private fun ignoreIndicators(path: Path): ChangeIndicators? {
+private fun ignoreIndicators(path: Path, scope: String?, directory: String): ChangeIndicators? {
+    val scoped = if (scope == null) null else linuxScopedMetadata(path)
     val indicators = try {
-        changeIndicators(path, regularOnly = true)
+        if (scoped != null) {
+            if (scoped.mountId.toString() != scope?.substringAfterLast('/')) throw DirectoryEvidenceChanged(directory)
+            ChangeIndicators(scoped.fingerprint, scoped.size, scoped.device)
+        } else {
+            // Distinguish an absent ignore file from an incomplete scoped read.
+            val fallback = changeIndicators(path, regularOnly = true)
+            if (scope != null) throw DirectoryEvidenceChanged(directory)
+            fallback
+        }
     } catch (_: NoSuchFileException) {
         return null
     }
@@ -992,7 +1001,7 @@ private fun readIgnoreRuleBytes(
     }
     work.check()
     if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.size ||
-        before != ignoreIndicators(path) || !matchesScopedMount(path, scope)
+        before != ignoreIndicators(path, scope, directory)
     ) throw DirectoryEvidenceChanged(directory)
     return bytes
 }
@@ -1468,11 +1477,11 @@ private fun collectObservation(
                 throw IOException("Nested mount prevents complete enumeration")
 
             val ignoreFile = dir.resolve(".sietchignore")
-            val before = ignoreIndicators(ignoreFile)
-            if (before != null && (before.device != device || !matchesScopedMount(ignoreFile, mountScope))) {
+            val relativeDirectory = root.relativize(dir).toString()
+            val before = ignoreIndicators(ignoreFile, mountScope, relativeDirectory)
+            if (before != null && before.device.toString() != device.toString()) {
                 throw IOException("Nested mount prevents reading enrolled ignore rules")
             }
-            val relativeDirectory = root.relativize(dir).toString()
             val bytes = before?.let { readIgnoreRuleBytes(ignoreFile, it, mountScope, relativeDirectory, work) }
             val evidence = PublicationDirectory(relativeDirectory, indicators.fingerprint,
                 if (before != null && bytes != null) ignoreEvidence(before, bytes) else null)
