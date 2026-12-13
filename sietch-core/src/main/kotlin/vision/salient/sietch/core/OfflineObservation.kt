@@ -1362,7 +1362,7 @@ private fun collectObservation(
     val filesystem = store?.type().orEmpty()
     val countsNewExtPaths = filesystem in setOf("ext2", "ext4")
     val readOnlyLinuxPaging = os == "Linux" &&
-        filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs")
+        filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs", "nilfs2")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
     if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
@@ -1925,7 +1925,9 @@ private fun walkListed(
             }
             val reader = NativeDirectoryPages.open(path, backend)
             if (reader == null) {
-                if (backend.requiresDirectorySizeAtEnd) throw IOException("Required native directory reader is unavailable")
+                if (backend.requiresDirectorySizeAtEnd || backend.isNilfs2) {
+                    throw IOException("Required native directory reader is unavailable")
+                }
                 if (cursor != null || partial != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
                 return false
             }
@@ -1989,7 +1991,9 @@ private fun walkListed(
         return try {
             walkNativePages(state, backend)
         } catch (failure: NativeCursorUnavailable) {
-            if (backend.requiresDirectorySizeAtEnd) throw IOException("Unable to verify native directory position", failure)
+            if (backend.requiresDirectorySizeAtEnd || backend.isNilfs2) {
+                throw IOException("Unable to verify native directory position", failure)
+            }
             state.rejectDirectoryCursor(relative, identity)
             state.rememberStreamingListing(relative)
             throw DirectoryEvidenceChanged(

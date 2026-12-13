@@ -174,6 +174,12 @@ zero before that boundary. Final publication validation still runs
 within one cycle.
 [Linux SquashFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/squashfs/dir.c)
 
+Read-only Linux NILFS2 mounts with a unique mount ID can resume native
+directory paging on x86-64 and arm64. Sietch probes the previous kernel
+page and replays the read before accepting a page-aligned offset. Final
+publication validation still runs within one cycle.
+[Linux NILFS2 directory iterator](https://github.com/torvalds/linux/blob/master/fs/nilfs2/dir.c)
+
 Linux tmpfs roots on x86-64 or arm64 use the same mount and boot
 binding. A saved directory position is reusable when the cursor
 advances and replay of the preceding page matches. A rejected cursor

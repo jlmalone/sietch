@@ -53,6 +53,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EROFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_SQUASHFS_X64("c", "getdents64", 0x000B0000),
     LINUX_SQUASHFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_NILFS2_X64("c", "getdents64", 0x000B0000),
+    LINUX_NILFS2_ARM64("c", "getdents64", 0x0008C000),
     LINUX_F2FS_X64("c", "getdents64", 0x000B0000),
     LINUX_F2FS_ARM64("c", "getdents64", 0x0008C000);
 
@@ -68,7 +70,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
-    val isExt2: Boolean get() = this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
+    val isNilfs2: Boolean get() = this == LINUX_NILFS2_X64 || this == LINUX_NILFS2_ARM64
+    val requiresPageBoundaryProbe: Boolean get() = isNilfs2 || this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
     val requiresDirectorySizeAtEnd: Boolean
         get() = isSquashfs || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
     val hasDarwinDirectoryHint: Boolean get() = this == DARWIN_NTFS_READ_ONLY || this == DARWIN_HFS_READ_ONLY
@@ -93,6 +96,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "erofs" && architecture in setOf("aarch64", "arm64") -> LINUX_EROFS_ARM64
                 os == "Linux" && filesystem == "squashfs" && architecture in setOf("amd64", "x86_64") -> LINUX_SQUASHFS_X64
                 os == "Linux" && filesystem == "squashfs" && architecture in setOf("aarch64", "arm64") -> LINUX_SQUASHFS_ARM64
+                os == "Linux" && filesystem == "nilfs2" && architecture in setOf("amd64", "x86_64") -> LINUX_NILFS2_X64
+                os == "Linux" && filesystem == "nilfs2" && architecture in setOf("aarch64", "arm64") -> LINUX_NILFS2_ARM64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
                 os == "Linux" && filesystem == "f2fs" && architecture in setOf("amd64", "x86_64") -> LINUX_F2FS_X64
@@ -316,14 +321,14 @@ internal class NativeDirectoryPages private constructor(
 
     fun read(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
         val page = readRaw(offset) ?: return null
-        if (backend.isExt2 && page.first.next % linuxPageSize == 0L) {
-            // On ext2, a failed directory page can advance the offset even
+        if (backend.requiresPageBoundaryProbe && page.first.next % linuxPageSize == 0L) {
+            // On ext2 and NILFS2, a failed page can advance the offset even
             // when getdents64 returns earlier entries instead of the error.
             try {
                 readRaw(page.first.next - linuxPageSize)
-                if (readRaw(offset) != page) throw IOException("Ext2 directory page changed during verification")
+                if (readRaw(offset) != page) throw IOException("Native directory page changed during verification")
             } catch (failure: NativeCursorUnavailable) {
-                throw IOException("Unable to verify the ext2 directory page boundary", failure)
+                throw IOException("Unable to verify the native directory page boundary", failure)
             }
         }
         if (!backend.hasDarwinDirectoryHint || page.first.next == Long.MAX_VALUE) return page
