@@ -400,18 +400,18 @@ private fun walkListed(
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         checkDirectory()
-        listedChildren(path, cached).forEach(::walkChild)
+        visitListedChildren(path, cached.inputStream(), work, ::walkChild)
     } else if (native) {
         readNativeListing(path, work) { stream, size ->
             checkDirectory()
             if (size <= MAX_DIRECTORY_LISTING_BYTES) {
                 val listing = stream.readNBytes(size.toInt())
                 if (listing.size.toLong() != size) throw IOException("Incomplete directory listing")
-                val children = listedChildren(path, listing)
+                if (listing.isNotEmpty() && listing.last() != 0.toByte()) throw IOException("Incomplete directory listing")
                 enumeration?.recordListing(relative, identity, listing)
-                children.forEach(::walkChild)
+                visitListedChildren(path, listing.inputStream(), work, ::walkChild)
             } else {
-                visitSpoolChildren(path, stream, work, ::walkChild)
+                visitListedChildren(path, stream, work, ::walkChild)
             }
         }
     } else {
@@ -433,7 +433,7 @@ private fun walkListed(
                             continue
                         }
                         buffered = null
-                        listedChildren(path, listing.toByteArray()).forEach(::walkChild)
+                        visitListedChildren(path, listing.toByteArray().inputStream(), work, ::walkChild)
                     }
                     walkChild(child)
                 }
@@ -444,17 +444,10 @@ private fun walkListed(
         checkDirectory()
         buffered?.toByteArray()?.let { listing ->
             enumeration?.recordListing(relative, identity, listing)
-            listedChildren(path, listing).forEach(::walkChild)
+            visitListedChildren(path, listing.inputStream(), work, ::walkChild)
         }
     }
     visitor.postVisitDirectory(path, null)
-}
-
-private fun listedChildren(parent: Path, listing: ByteArray): List<Path> {
-    val names = listing.decodeToString(throwOnInvalidSequence = true)
-    if (names.isEmpty()) return emptyList()
-    if (!names.endsWith('\u0000')) throw IOException("Incomplete directory listing")
-    return names.dropLast(1).split('\u0000').map { checkedListedChild(parent, it) }
 }
 
 private fun checkedListedChild(parent: Path, name: String): Path {
@@ -465,24 +458,30 @@ private fun checkedListedChild(parent: Path, name: String): Path {
     return child
 }
 
-private fun visitSpoolChildren(parent: Path, input: InputStream, work: ObservationWork, visit: (Path) -> Unit) {
+private fun visitListedChildren(parent: Path, input: InputStream, work: ObservationWork, visit: (Path) -> Unit) {
     val name = ByteArrayOutputStream()
-    val stream = input.buffered(64 * 1024)
+    val buffer = ByteArray(16 * 1024)
     while (true) {
-        when (val byte = stream.read()) {
-            -1 -> break
-            0 -> {
-                work.check()
-                visit(checkedListedChild(parent, name.toByteArray().decodeToString(throwOnInvalidSequence = true)))
-                name.reset()
-            }
-            else -> {
-                if (name.size() >= 1024 * 1024) throw IOException("Native directory entry exceeds path budget")
-                name.write(byte)
-            }
+        work.check()
+        val count = input.read(buffer)
+        if (count < 0) break
+        var start = 0
+        for (index in 0 until count) {
+            if (buffer[index] != 0.toByte()) continue
+            appendListingNameBytes(name, buffer, start, index - start)
+            work.check()
+            visit(checkedListedChild(parent, name.toByteArray().decodeToString(throwOnInvalidSequence = true)))
+            name.reset()
+            start = index + 1
         }
+        appendListingNameBytes(name, buffer, start, count - start)
     }
-    if (name.size() != 0) throw IOException("Incomplete native directory listing")
+    if (name.size() != 0) throw IOException("Incomplete directory listing")
+}
+
+private fun appendListingNameBytes(name: ByteArrayOutputStream, buffer: ByteArray, offset: Int, length: Int) {
+    if (name.size() + length > 1024 * 1024) throw IOException("Directory entry exceeds path budget")
+    name.write(buffer, offset, length)
 }
 
 private fun readNativeListing(path: Path, work: ObservationWork, consume: (InputStream, Long) -> Unit) {
