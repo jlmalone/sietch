@@ -1483,9 +1483,20 @@ private fun walkListed(
                 visitListing(it, persisted = true)
             }
         }
+    } else if (enumeration?.streamsNativeListing(relative) == true) {
+        // A prior portable capture ran out of time. Stage children as the
+        // iterator yields them instead of waiting for a complete name spool.
+        try {
+            Files.newDirectoryStream(path).use { stream ->
+                for (child in stream) walkChild(child, uncached = true)
+            }
+        } catch (failure: DirectoryIteratorException) {
+            throw failure.cause ?: failure
+        }
     } else {
         var buffered: ByteArrayOutputStream? = ByteArrayOutputStream()
         var spool: ListingSpool? = null
+        var persisted = false
         try {
             Files.newDirectoryStream(path).use { stream ->
                 for (child in stream) {
@@ -1525,17 +1536,20 @@ private fun walkListed(
             checkDirectory()
             val spill = spool
             if (spill != null) {
-                val persisted = enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
+                persisted = enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
                 checkDirectory()
                 visitListing(spill.rewind(), persisted)
             } else {
                 buffered?.toByteArray()?.let { listing ->
-                    val persisted = enumeration?.recordListing(relative, identity, listing) == true
+                    persisted = enumeration?.recordListing(relative, identity, listing) == true
                     visitListing(listing.inputStream(), persisted)
                 }
             }
         } catch (failure: DirectoryIteratorException) {
             throw failure.cause ?: failure
+        } catch (failure: ObservationBudgetReached) {
+            if (!persisted) enumeration?.rememberStreamingListing(relative)
+            throw failure
         } finally {
             spool?.close()
         }
