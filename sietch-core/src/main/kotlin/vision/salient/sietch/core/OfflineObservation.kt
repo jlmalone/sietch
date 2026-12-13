@@ -2,6 +2,7 @@ package vision.salient.sietch.core
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
@@ -9,6 +10,7 @@ import kotlinx.serialization.json.encodeToStream
 import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
 import java.io.FilterOutputStream
+import java.io.FilterInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -176,6 +178,97 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     fun metrics() = ObservationMetrics(directories, entries, bytesHashed, (System.nanoTime() - started) / 1_000_000)
 }
 
+@Serializable
+private data class PublicationDirectory(val path: String, val fingerprint: String, val ignoreFingerprint: String?)
+
+@Serializable
+private data class PublicationEvidence(
+    val rootPath: String, val device: String, val rootFileKey: String,
+    val directories: List<PublicationDirectory>,
+) {
+    fun checkedRoot(resolveRoot: () -> Path): Path {
+        val root = resolveRoot()
+        if (root.toString() != rootPath ||
+            Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()?.toString() != rootFileKey ||
+            Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS).toString() != device
+        ) throw IOException("Root identity changed during scan")
+        return root
+    }
+
+    fun validate(resolveRoot: () -> Path, work: ObservationWork) {
+        val root = checkedRoot(resolveRoot)
+        for (directory in directories) {
+            work.check()
+            val path = publicationPath(root, directory.path)
+            if (changeIndicators(path).fingerprint != directory.fingerprint) throw IOException("Directory changed during scan")
+            if (ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint) {
+                throw IOException("Ignore rules changed during scan")
+            }
+        }
+        work.check()
+    }
+}
+
+@Serializable
+private data class PendingPublication(
+    val baseRevision: Long?, val baseObservedAt: String?, val stagedIdentity: String,
+    val evidence: PublicationEvidence,
+)
+
+private fun publicationPath(root: Path, relative: String): Path {
+    val suffix = Path.of(relative)
+    if (suffix.isAbsolute || suffix.normalize() != suffix || suffix.any { it.toString() == ".." }) {
+        throw IOException("Invalid pending observation path")
+    }
+    return root.resolve(suffix)
+}
+
+private fun ignoreIndicators(path: Path): ChangeIndicators? {
+    if (Files.notExists(path, NOFOLLOW_LINKS)) return null
+    val indicators = changeIndicators(path, regularOnly = true)
+    if (indicators.size > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
+    return indicators
+}
+
+private fun ignoreFingerprint(path: Path): String? = ignoreIndicators(path)?.let { "${it.fingerprint}:${it.size}" }
+
+private fun stagedIdentity(path: Path): String =
+    changeIndicators(path, regularOnly = true).let { "${it.fingerprint}:${it.size}" }
+
+@OptIn(ExperimentalSerializationApi::class)
+private fun <T> readPublicationFile(path: Path, serializer: KSerializer<T>, work: ObservationWork): T =
+    Files.newInputStream(path, NOFOLLOW_LINKS).use { file ->
+        val checked = object : FilterInputStream(file) {
+            override fun read(): Int {
+                work.check()
+                return file.read()
+            }
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                work.check()
+                return file.read(bytes, offset, length)
+            }
+        }
+        checked.buffered(64 * 1024).use { Json.decodeFromStream(serializer, it) }
+    }
+
+@OptIn(ExperimentalSerializationApi::class)
+private fun <T> writePublicationFile(
+    path: Path, serializer: KSerializer<T>, value: T, work: ObservationWork,
+) {
+    val file = Files.newOutputStream(path)
+    val checked = object : FilterOutputStream(file) {
+        override fun write(value: Int) {
+            work.check()
+            out.write(value)
+        }
+        override fun write(bytes: ByteArray, offset: Int, length: Int) {
+            work.check()
+            out.write(bytes, offset, length)
+        }
+    }
+    checked.buffered(64 * 1024).use { Json.encodeToStream(serializer, value, it) }
+}
+
 /**
  * [resolveRoot] must independently resolve and validate the enrolled volume/root on every call.
  * [state] is an operator-private directory outside the observed tree.
@@ -198,6 +291,8 @@ fun observeRoot(
         val lock = channel.tryLock() ?: throw IOException("A scan is already running")
         lock.use {
             val current = state.resolve("observation.json")
+            val staged = state.resolve("pending-observation.json")
+            val marker = state.resolve("pending-publication.json")
             val checkpointPath = state.resolve("verified-checkpoint.json")
             val checkpoint = ObservationCheckpoint(checkpointPath)
             val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
@@ -208,30 +303,38 @@ fun observeRoot(
                     }
                     work.check()
                     require(previous == null || previous.originId == originId && previous.rootId == rootId)
-                    val (observation, validatePublication) =
-                        collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration)
-                    if (observation != previous) {
-                        replaceObservationFile(current, beforePublish = validatePublication) { stage ->
-                            Files.newOutputStream(stage).use { file ->
-                                val checked = object : FilterOutputStream(file) {
-                                    override fun write(value: Int) {
-                                        work.check()
-                                        out.write(value)
-                                    }
-
-                                    override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                                        work.check()
-                                        out.write(bytes, offset, length)
-                                    }
+                    val resumed = if (limits == null) null else resumePublication(
+                        originId, rootId, previous, current, staged, marker, work, resolveRoot,
+                    )
+                    val observation = resumed ?: collectObservation(
+                        originId, rootId, previous, resolveRoot, work, checkpoint, enumeration,
+                    ).let { result ->
+                        when {
+                            result.observation == previous -> result.evidence.validate(resolveRoot, work)
+                            limits == null -> replaceObservationFile(current, beforePublish = {
+                                result.evidence.validate(resolveRoot, work)
+                            }) { file -> writePublicationFile(file, RootObservation.serializer(), result.observation, work) }
+                            else -> {
+                                Files.deleteIfExists(marker)
+                                replaceObservationFile(staged) { file ->
+                                    writePublicationFile(file, RootObservation.serializer(), result.observation, work)
                                 }
-                                checked.buffered(64 * 1024).use {
-                                    Json.encodeToStream(RootObservation.serializer(), observation, it)
+                                replaceObservationFile(marker) { file ->
+                                    val pending = PendingPublication(
+                                        previous?.revision, previous?.observedAt, stagedIdentity(staged), result.evidence,
+                                    )
+                                    writePublicationFile(file, PendingPublication.serializer(), pending, work)
                                 }
+                                result.evidence.validate(resolveRoot, work)
+                                Files.move(staged, current, ATOMIC_MOVE, REPLACE_EXISTING)
                             }
                         }
-                    } else validatePublication()
+                        result.observation
+                    }
+                    runCatching { Files.deleteIfExists(marker) }
+                    runCatching { Files.deleteIfExists(staged) }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
-                    runCatching { enumeration?.finishScan() }
+                    runCatching { enumeration?.finishScan(pruneListings = resumed == null) }
                     runCatching { Files.deleteIfExists(checkpointPath) }
                     runCatching { checkpoint.discardPartial() }
                     observation
@@ -254,8 +357,49 @@ fun observeRoot(
 
 private data class CollectedObservation(
     val observation: RootObservation,
-    val validatePublication: () -> Unit,
+    val evidence: PublicationEvidence,
 )
+
+private fun resumePublication(
+    originId: String, rootId: String, previous: RootObservation?, current: Path, staged: Path, marker: Path,
+    work: ObservationWork, resolveRoot: () -> Path,
+): RootObservation? {
+    if (Files.notExists(marker, NOFOLLOW_LINKS)) return null
+    val candidate = try {
+        if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) throw IOException("Invalid pending publication marker")
+        val pending = readPublicationFile(marker, PendingPublication.serializer(), work)
+        if (pending.baseRevision != previous?.revision || pending.baseObservedAt != previous?.observedAt ||
+            pending.stagedIdentity != stagedIdentity(staged)
+        ) throw IOException("Pending observation no longer matches its base or staged file")
+        val observation = readPublicationFile(staged, RootObservation.serializer(), work)
+        if (observation.originId != originId || observation.rootId != rootId ||
+            observation.revision != Math.addExact(previous?.revision ?: 0L, 1L)
+        ) throw IOException("Pending observation no longer matches its enrolled root")
+        val root = pending.evidence.checkedRoot(resolveRoot)
+        for (file in observation.files) {
+            work.check()
+            val indicators = changeIndicators(publicationPath(root, file.relativePath), regularOnly = true)
+            if (indicators.fingerprint != file.fingerprint || indicators.size != file.size ||
+                indicators.device.toString() != pending.evidence.device
+            ) throw IOException("Pending observation file changed")
+        }
+        pending.evidence.validate(resolveRoot, work)
+        if (pending.stagedIdentity != stagedIdentity(staged)) throw IOException("Pending observation file was replaced")
+        work.check()
+        observation
+    } catch (failure: ObservationBudgetReached) {
+        throw failure
+    } catch (failure: Exception) {
+        if (Thread.currentThread().isInterrupted) throw failure
+        // An invalid candidate is disposable. The previous published root
+        // remains authoritative and the next traversal can still reuse hashes.
+        Files.deleteIfExists(marker)
+        Files.deleteIfExists(staged)
+        return null
+    }
+    Files.move(staged, current, ATOMIC_MOVE, REPLACE_EXISTING)
+    return candidate
+}
 
 private fun collectObservation(
     originId: String,
@@ -281,13 +425,6 @@ private fun collectObservation(
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
     val directories = mutableMapOf<Path, String>()
     val ignoreObservations = mutableMapOf<Path, ChangeIndicators?>()
-
-    fun ignoreIndicators(path: Path): ChangeIndicators? {
-        if (Files.notExists(path, NOFOLLOW_LINKS)) return null
-        val indicators = changeIndicators(path, regularOnly = true)
-        if (indicators.size > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
-        return indicators
-    }
 
     fun visit(path: Path, attributes: BasicFileAttributes, directory: Boolean) {
         if (enumeration == null) work.entry(directory)
@@ -374,21 +511,11 @@ private fun collectObservation(
         return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration, nativeWalk = true)
     }
 
-    val validatePublication = {
-        for ((directory, indicators) in directories) {
-            work.check()
-            if (changeIndicators(directory).fingerprint != indicators) throw IOException("Directory changed during scan")
-        }
-        for ((ignoreFile, indicators) in ignoreObservations) {
-            work.check()
-            if (ignoreIndicators(ignoreFile) != indicators) throw IOException("Ignore rules changed during scan")
-        }
-        if (resolveRoot() != root ||
-            Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootAttributes.fileKey() ||
-            Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS) != device
-        ) throw IOException("Root identity changed during scan")
+    val evidence = PublicationEvidence(root.toString(), device.toString(), rootAttributes.fileKey().toString(), directories.map { (directory, indicators) ->
         work.check()
-    }
+        val ignore = ignoreObservations[directory.resolve(".sietchignore")]
+        PublicationDirectory(root.relativize(directory).toString(), indicators, ignore?.let { "${it.fingerprint}:${it.size}" })
+    })
 
     work.check()
     val orderedFiles = files.sortedBy(ObservedFile::relativePath)
@@ -398,7 +525,7 @@ private fun collectObservation(
         originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
         orderedFiles,
     )
-    return CollectedObservation(observation, validatePublication)
+    return CollectedObservation(observation, evidence)
 }
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024

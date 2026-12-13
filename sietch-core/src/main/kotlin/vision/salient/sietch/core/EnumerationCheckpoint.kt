@@ -319,16 +319,18 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending = 0
     }
 
-    fun finishScan() {
+    fun finishScan(pruneListings: Boolean = true) {
         // Keep only used, complete listings. Future walks still validate each
         // cached directory identity and visit all listed children.
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM visited_entries")
             it.executeUpdate("DELETE FROM observed_files")
             it.executeUpdate("DELETE FROM traversal_resume")
-            it.executeUpdate("DELETE FROM native_listings WHERE path NOT IN (SELECT path FROM used_listings)")
-            it.executeUpdate("DELETE FROM large_listing_pages WHERE path NOT IN (SELECT path FROM used_listings)")
-            it.executeUpdate("DELETE FROM large_listings WHERE path NOT IN (SELECT path FROM used_listings)")
+            if (pruneListings) {
+                it.executeUpdate("DELETE FROM native_listings WHERE path NOT IN (SELECT path FROM used_listings)")
+                it.executeUpdate("DELETE FROM large_listing_pages WHERE path NOT IN (SELECT path FROM used_listings)")
+                it.executeUpdate("DELETE FROM large_listings WHERE path NOT IN (SELECT path FROM used_listings)")
+            }
             it.executeUpdate("DELETE FROM used_listings")
         }
         connection.commit()
