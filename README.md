@@ -138,6 +138,15 @@ changes or traversal finishes. A listing that cannot reach end of
 directory within the capture budget still needs a resumable native reader.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
 
+If a portable listing or a live metadata pass runs out of time, a
+longer bounded window can help when the entire pass fits within it.
+For a local `sietch observe` run, `--max-seconds` controls that window.
+For CHOAM scheduled maintenance, `continuationScanSeconds` applies to
+pending scans and must fit within `totalSeconds` after reserving
+`publishSeconds` and 12 seconds for scan exit. The effective scan budget
+can be shorter once the cycle has started. If even the longer window
+cannot complete the pass, the previous complete catalog remains current.
+
 Linux exFAT, F2FS and XFS roots can use native listing checkpoints when the kernel provides
 a unique mount ID. Sietch binds pending work and reusable hashes to that mount
 and boot. After a remount, it starts a new traversal and rehashes files before
