@@ -419,11 +419,17 @@ private data class PublicationEvidence(
                 }
                 val ignoreFile = path.resolve(".sietchignore")
                 val actualIgnore = ignoreIndicators(ignoreFile)
-                val ignoreFingerprint = actualIgnore?.let { "${it.fingerprint}:${it.size}" }
-                if (ignoreFingerprint != directory.ignoreFingerprint ||
+                val savedMetadata = directory.ignoreFingerprint?.substringBefore(IGNORE_DIGEST_SEPARATOR)
+                if (actualIgnore?.ignoreMetadata() != savedMetadata ||
                     actualIgnore != null && (actualIgnore.device.toString() != device || !matchesScopedMount(ignoreFile, mountScope))
                 ) throw DirectoryEvidenceChanged(directory.path)
-                if (actualIgnore != null) requireApfsAttachment(ignoreFile)
+                if (actualIgnore != null) {
+                    requireApfsAttachment(ignoreFile)
+                    val rules = readIgnoreRuleBytes(ignoreFile, actualIgnore, mountScope, directory.path, work)
+                    if (ignoreEvidence(actualIgnore, rules) != directory.ignoreFingerprint) {
+                        throw DirectoryEvidenceChanged(directory.path)
+                    }
+                }
             } catch (_: NoSuchFileException) {
                 throw DirectoryEvidenceChanged(directory.path)
             } catch (_: UnsupportedObservationEntry) {
@@ -854,6 +860,26 @@ private fun ignoreIndicators(path: Path): ChangeIndicators? {
     }
     if (indicators.size > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
     return indicators
+}
+
+private const val IGNORE_DIGEST_SEPARATOR = "#sha256="
+
+private fun ChangeIndicators.ignoreMetadata() = "$fingerprint:$size"
+
+private fun ignoreEvidence(indicators: ChangeIndicators, bytes: ByteArray): String {
+    val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+    return indicators.ignoreMetadata() + IGNORE_DIGEST_SEPARATOR + java.util.HexFormat.of().formatHex(hash)
+}
+
+private fun readIgnoreRuleBytes(
+    path: Path, before: ChangeIndicators, scope: String?, directory: String, work: ObservationWork,
+): ByteArray {
+    val bytes = Files.newInputStream(path, NOFOLLOW_LINKS).use { it.readNBytes(MAX_IGNORE_FILE_BYTES + 1) }
+    work.check()
+    if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.size ||
+        before != ignoreIndicators(path) || !matchesScopedMount(path, scope)
+    ) throw DirectoryEvidenceChanged(directory)
+    return bytes
 }
 
 internal fun stagedIdentity(path: Path): String =
@@ -1303,23 +1329,14 @@ private fun collectObservation(
             if (before != null && (before.device != device || !matchesScopedMount(ignoreFile, mountScope))) {
                 throw IOException("Nested mount prevents reading enrolled ignore rules")
             }
-            val evidence = PublicationDirectory(
-                root.relativize(dir).toString(), indicators.fingerprint, before?.let { "${it.fingerprint}:${it.size}" },
-            )
+            val relativeDirectory = root.relativize(dir).toString()
+            val bytes = before?.let { readIgnoreRuleBytes(ignoreFile, it, mountScope, relativeDirectory, work) }
+            val evidence = PublicationDirectory(relativeDirectory, indicators.fingerprint,
+                if (before != null && bytes != null) ignoreEvidence(before, bytes) else null)
             directories[dir] = enumeration?.enterDirectory(evidence)
                 ?: EnumerationCheckpoint.TraversalDirectory(evidence, offset = 0, complete = false)
-            if (before != null) {
-                val bytes = Files.newInputStream(ignoreFile, NOFOLLOW_LINKS).use {
-                    it.readNBytes(MAX_IGNORE_FILE_BYTES + 1)
-                }
-                work.check()
-                if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.size) {
-                    throw IOException("Ignore rules changed during scan or exceeded the read limit")
-                }
+            if (bytes != null) {
                 val parsed = SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() })
-                if (before != ignoreIndicators(ignoreFile) || !matchesScopedMount(ignoreFile, mountScope)) {
-                    throw DirectoryEvidenceChanged(evidence.path)
-                }
                 directoryRules[dir] = parsed
                 rules.push(parsed)
             }
