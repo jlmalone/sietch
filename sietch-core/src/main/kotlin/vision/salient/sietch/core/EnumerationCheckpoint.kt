@@ -629,13 +629,17 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private fun repairSubtree(path: String, check: () -> Unit) {
+        listingBytes = null
         for (spool in completedSpools()) {
-            if (path.isEmpty() || spool.path == path || spool.path.startsWith("$path/")) {
+            if (path.isEmpty() || spool.path.isEmpty() || spool.path == path ||
+                spool.path.startsWith("$path/") || path.startsWith("${spool.path}/")
+            ) {
                 check()
                 discardCompletedSpool(spool.path)
             }
         }
-        for (table in traversalTables()) {
+        val listingTables = listOf("native_listings", "large_listings", "large_listing_pages")
+        for (table in traversalTables() + listingTables) {
             // Streaming preference is a retry decision, independent of the
             // listing evidence this repair invalidates.
             if (table == "traversal_streaming_listings" || table == "traversal_rejected_native_directories") continue
@@ -662,10 +666,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 } while (deleted > 0)
             }
         }
-        rewindAncestors(path, check)
+        rewindAncestors(path, check, listingTables)
     }
 
-    private fun rewindAncestors(path: String, check: () -> Unit) {
+    private fun rewindAncestors(path: String, check: () -> Unit, listingTables: List<String> = emptyList()) {
         var ancestor = path.substringBeforeLast('/', "")
         connection.prepareStatement("UPDATE traversal_directories SET complete=0, listing_offset=0 WHERE path=?").use { rewind ->
             do {
@@ -676,6 +680,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 deleteListing(ancestor, "traversal_native_page_progress")
                 deleteListing(ancestor, prefixTable(false))
                 deleteListing(ancestor, prefixTable(true))
+                for (table in listingTables) deleteListing(ancestor, table)
                 if (ancestor.isEmpty()) break
                 ancestor = ancestor.substringBeforeLast('/', "")
             } while (true)
