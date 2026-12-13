@@ -1779,6 +1779,7 @@ private fun walkListed(
         var savedEntries = replayEntries
         fun digestPrefix(): ByteArray = ByteArray(digest.digestSize).also { SHA256Digest(digest).doFinal(it, 0) }
         fun persistPrefix() {
+            checkDirectory()
             state.saveListingPrefix(relative, nativeNames, entries, digestPrefix())
             savedEntries = entries
         }
