@@ -52,6 +52,8 @@ scan deadline. Publication still requires every directory check to succeed.
 Bounded scans read directory evidence in pages from the matching traversal
 checkpoint, so pending publication files do not duplicate the directory set.
 Until publication, the prior observation remains available.
+If a scan stops after the atomic catalog rename, the next scan can finish
+recording its summary and index from a receipt tied to the installed file.
 Every bounded scan validates the staged file metadata before publication,
 including unchanged scans. Sietch persists validation progress periodically
 so a forced stop can resume close to the last completed record.

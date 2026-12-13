@@ -347,6 +347,12 @@ private data class AssemblySeed(
 @Serializable
 private data class PublicationBaseline(val identity: String, val summary: ObservationSummary)
 
+@Serializable
+private data class PublicationCommit(
+    val fileIdentity: String, val summary: ObservationSummary, val directoryEpoch: String?, val mountScope: String?,
+    val validatedAt: String,
+)
+
 private data class PublicationResult<T>(val summary: ObservationSummary, val value: T, val mountScope: String? = null)
 
 @Serializable
@@ -370,6 +376,7 @@ private class PublicationFiles(state: Path) {
     val fileIndex: Path = state.resolve("pending-file-evidence.bin")
     val progress: Path = state.resolve("pending-file-validation.json")
     val directoryProgress: Path = state.resolve("pending-directory-validation.json")
+    val commit: Path = state.resolve("pending-publication-commit.json")
     val assembly: Path = state.resolve("pending-catalog-assembly.json")
     val assemblyCursor: Path = state.resolve("pending-catalog-cursor.json")
 
@@ -381,6 +388,7 @@ private class PublicationFiles(state: Path) {
         Files.deleteIfExists(assemblyCursor)
         Files.deleteIfExists(fileIndex)
         Files.deleteIfExists(observation)
+        Files.deleteIfExists(commit)
     }
 }
 
@@ -539,6 +547,39 @@ private fun ignoreFingerprint(path: Path): String? = ignoreIndicators(path)?.let
 private fun stagedIdentity(path: Path): String =
     changeIndicators(path, regularOnly = true).let { "${it.fingerprint}:${it.size}" }
 
+private fun renameIdentity(path: Path): String {
+    val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    if (!attrs.isRegularFile || attrs.fileKey() == null) throw IOException("Invalid publication file identity")
+    return "${attrs.fileKey()}:${attrs.size()}:${attrs.lastModifiedTime()}"
+}
+
+private fun recoverPublicationCommit(
+    originId: String, rootId: String, current: Path, currentIdentity: String, baseline: Path,
+    files: PublicationFiles, checkpoint: EnumerationCheckpoint, work: ObservationWork,
+): ObservationSummary? {
+    if (!Files.isRegularFile(files.commit, NOFOLLOW_LINKS) || Files.size(files.commit) > 16_384 ||
+        !Files.notExists(files.observation, NOFOLLOW_LINKS)
+    ) return null
+    val receipt = readPublicationFile(files.commit, PublicationCommit.serializer(), work)
+    if (receipt.summary.originId != originId || receipt.summary.rootId != rootId ||
+        receipt.summary.fileCount < 0 || receipt.fileIdentity != renameIdentity(current) ||
+        runCatching { Instant.parse(receipt.validatedAt) }.isFailure
+    ) throw TraversalChanged("Publication receipt no longer matches the installed observation")
+    savePublicationBaseline(baseline, currentIdentity, receipt.summary)
+    if (!checkpoint.hasPublishedRows(currentIdentity) && receipt.directoryEpoch != null) {
+        val indexAvailable = try {
+            checkpoint.requireCompleteRoot(receipt.directoryEpoch)
+            true
+        } catch (_: TraversalChanged) {
+            false
+        }
+        if (indexAvailable) checkpoint.finishScan(currentIdentity, pruneListings = false, mountScope = receipt.mountScope)
+    }
+    replaceObservation(work.state.resolve("scan-succeeded"), receipt.validatedAt)
+    files.discard()
+    return receipt.summary
+}
+
 private fun savePublicationBaseline(path: Path, identity: String, summary: ObservationSummary) {
     replaceObservation(path, Json.encodeToString(PublicationBaseline.serializer(), PublicationBaseline(identity, summary)))
 }
@@ -623,9 +664,19 @@ private fun <T : Any> observeRootResult(
             val checkpointPath = state.resolve("verified-checkpoint.json")
             val checkpoint = ObservationCheckpoint(checkpointPath)
             val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
-            enumeration.use {
+            enumeration.use checkpointUse@ {
                 try {
                     val currentIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
+                    if (currentIdentity != null && enumeration != null) {
+                        val recovered = recoverPublicationCommit(
+                            originId, rootId, current, currentIdentity, baselinePath, pendingFiles, enumeration, work,
+                        )
+                        if (recovered != null) return@checkpointUse resultOf(recovered) {
+                            readPublicationFile(current, RootObservation.serializer(), work).also {
+                                if (it.summary() != recovered) throw IOException("Published observation does not match its receipt")
+                            }
+                        }
+                    }
                     val previous by lazy {
                         currentIdentity?.let { readPublicationFile(current, RootObservation.serializer(), work) }
                     }
@@ -691,15 +742,11 @@ private fun <T : Any> observeRootResult(
                             }
                         }
                     }
-                    runCatching { pendingFiles.discard() }
-                    val publishedIdentity = runCatching { stagedIdentity(current) }.getOrNull()
-                    if (publishedIdentity != null) {
-                        runCatching { savePublicationBaseline(baselinePath, publishedIdentity, observation.summary) }
-                        runCatching {
-                            enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal, mountScope = observation.mountScope)
-                        }
-                    }
+                    val publishedIdentity = stagedIdentity(current)
+                    savePublicationBaseline(baselinePath, publishedIdentity, observation.summary)
+                    enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal, mountScope = observation.mountScope)
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
+                    pendingFiles.discard()
                     runCatching { Files.deleteIfExists(checkpointPath) }
                     runCatching { checkpoint.discardPartial() }
                     observation.value
@@ -764,6 +811,13 @@ private fun <T : Any> resumePublication(
             baseIdentity != liveBaseIdentity
         ) throw IOException("Pending observation files were replaced")
         work.check()
+        if (!pending.unchanged) {
+            val receipt = PublicationCommit(
+                renameIdentity(files.observation), summary, pending.evidence.directoryEpoch, pending.evidence.mountScope,
+                Instant.now().toString(),
+            )
+            replaceObservation(files.commit, Json.encodeToString(PublicationCommit.serializer(), receipt))
+        }
         pending.unchanged to PublicationResult(summary, value, pending.evidence.mountScope)
     } catch (failure: ObservationBudgetReached) {
         throw failure
