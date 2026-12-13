@@ -152,7 +152,7 @@ private class ObservationCheckpoint(private val path: Path) {
     }
 }
 
-private class ObservationBudgetReached(message: String) : IOException(message)
+private class ObservationBudgetReached(message: String, cause: IOException? = null) : IOException(message, cause)
 
 private class ObservationWork(private val limits: ObservationLimits?, val state: Path) {
     private val started = System.nanoTime()
@@ -903,13 +903,22 @@ private fun <T : Any> resumePublication(
         ) throw IOException("Pending observation no longer matches its enrolled root")
         val root = pending.evidence.checkedRoot(resolveRoot)
         pending.evidence.requireTraversal(enumeration)
-        validatePendingFiles(pending, files, root, work)
         val value = resultOf(summary) {
             readPublicationFile(files.observation, RootObservation.serializer(), work).also {
                 if (it.summary() != summary) throw IOException("Pending observation does not match its summary")
             }
         }
-        pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
+        val mutable = pending.evidence.snapshotIdentity == null
+        var validationPhase = "file metadata validation"
+        try {
+            validatePendingFiles(pending, files, root, work)
+            validationPhase = "directory and ignore-rule validation"
+            pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
+        } catch (failure: ObservationBudgetReached) {
+            val recovery = if (mutable) "The staged catalog is preserved and the live checks restart next cycle"
+                else "The staged catalog and last confirmed snapshot checks are preserved"
+            throw ObservationBudgetReached("Final $validationPhase reached the scan budget. $recovery", failure)
+        }
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
         if (pending.stagedIdentity != stagedIdentity(files.observation) ||
             pending.fileIndexIdentity != stagedIdentity(files.fileIndex) ||
