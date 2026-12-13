@@ -600,12 +600,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun repairFiles(paths: List<String>) {
         transactListing {
+            val rewound = mutableSetOf<String>()
             connection.prepareStatement("DELETE FROM $workingTable WHERE sort_key=?").use {
-                for (path in paths) {
+                for (path in paths.distinct()) {
                     it.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
                     it.executeUpdate()
                     deleteListing(path, "observed_files")
-                    rewindAncestors(path.substringBeforeLast('/', "")) {}
+                    rewindAncestors(path.substringBeforeLast('/', ""), rewound = rewound) {}
                 }
             }
         }
@@ -694,12 +695,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     private fun rewindAncestors(
         firstAncestor: String, listingTables: List<String> = emptyList(),
-        checkpoint: (String) -> Unit = {}, check: () -> Unit,
+        checkpoint: (String) -> Unit = {}, rewound: MutableSet<String>? = null, check: () -> Unit,
     ) {
         var ancestor = firstAncestor
         connection.prepareStatement("UPDATE traversal_directories SET complete=0, listing_offset=0 WHERE path=?").use { rewind ->
             do {
                 check()
+                if (rewound?.add(ancestor) == false) break
                 rewind.setString(1, ancestor)
                 rewind.executeUpdate()
                 deleteListing(ancestor, "traversal_native_positions")
