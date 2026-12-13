@@ -220,7 +220,10 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
 @Serializable
 internal data class PublicationDirectory(val path: String, val fingerprint: String, val ignoreFingerprint: String?)
 
-internal class TraversalChanged(message: String) : IOException(message)
+internal open class TraversalChanged(message: String) : IOException(message)
+
+internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
+    TraversalChanged("Directory membership or ignore evidence changed")
 
 @Serializable
 private data class PublicationEvidence(
@@ -283,9 +286,12 @@ private data class PublicationEvidence(
             if (mountScope != null && uniqueLinuxMountId(path)?.toString() != mountScope.substringAfterLast('/')) {
                 throw TraversalChanged("Directory moved outside the enrolled mount")
             }
-            if (changeIndicators(path).fingerprint != directory.fingerprint) throw TraversalChanged("Directory changed during scan")
-            if (ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint) {
-                throw TraversalChanged("Ignore rules changed during scan")
+            try {
+                if (changeIndicators(path).fingerprint != directory.fingerprint ||
+                    ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint
+                ) throw DirectoryEvidenceChanged(directory.path)
+            } catch (_: NoSuchFileException) {
+                throw DirectoryEvidenceChanged(directory.path)
             }
         }
         val workers by lazy {
@@ -757,7 +763,8 @@ private fun <T : Any> observeRootResult(
                     try {
                         if (failure is TraversalChanged || failure is NoSuchFileException || failure is SerializationException) {
                             pendingFiles.discard()
-                            enumeration?.resetTraversal()
+                            if (failure is DirectoryEvidenceChanged) enumeration?.repairDirectory(failure.relativeDirectory)
+                            else enumeration?.resetTraversal()
                         }
                         checkpoint.flush()
                         enumeration?.flush()
@@ -831,7 +838,8 @@ private fun <T : Any> resumePublication(
         // An invalid candidate is disposable. The previous published root
         // remains authoritative and the next traversal can still reuse hashes.
         files.discard()
-        enumeration?.resetTraversal()
+        if (failure is DirectoryEvidenceChanged) enumeration?.repairDirectory(failure.relativeDirectory)
+        else enumeration?.resetTraversal()
         return null
     }
     if (!candidate.first) Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
@@ -916,7 +924,7 @@ private fun collectObservation(
                     throw IOException("Ignore rules changed during scan or exceeded the read limit")
                 }
                 val parsed = SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() })
-                if (before != ignoreIndicators(ignoreFile)) throw IOException("Ignore rules changed during scan")
+                if (before != ignoreIndicators(ignoreFile)) throw DirectoryEvidenceChanged(evidence.path)
                 directoryRules[dir] = parsed
                 rules.push(parsed)
             }
@@ -1156,7 +1164,11 @@ private fun walkListed(
         walkListed(root, child, visitor, work, enumeration, directories, native, resumed, pageBackend)
     }
     fun checkDirectory() {
-        if (changeIndicators(path).fingerprint != identity) throw TraversalChanged("Directory changed during enumeration")
+        try {
+            if (changeIndicators(path).fingerprint != identity) throw DirectoryEvidenceChanged(relative)
+        } catch (_: NoSuchFileException) {
+            throw DirectoryEvidenceChanged(relative)
+        }
     }
     fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
         visitListedChildren(path, input, work, offset) { child, end ->

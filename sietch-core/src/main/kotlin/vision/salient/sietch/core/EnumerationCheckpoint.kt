@@ -71,6 +71,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_repair (id INTEGER PRIMARY KEY, path TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS published_mount_scope (id INTEGER PRIMARY KEY, scope TEXT NOT NULL)")
         }
         connection.autoCommit = false
@@ -164,7 +165,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 if (rows.next()) rows.getString(1) to rows.getString(2) else null
             }
         }
-        if (saved != null && saved.first == base) return TraversalEpoch(saved.second, resumed = true)
+        if (saved != null && saved.first == base) {
+            repairSubtree(check)
+            return TraversalEpoch(saved.second, resumed = true)
+        }
         resetTraversal()
         // Invalidate the old epoch before deleting its rows. A budget stop
         // leaves only disposable rows, and the next cycle resumes clearing them.
@@ -199,7 +203,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
         if (existing != null) {
-            if (existing.evidence != evidence) throw TraversalChanged("Directory or ignore evidence changed: ${evidence.path}")
+            if (existing.evidence != evidence) throw DirectoryEvidenceChanged(evidence.path)
             return existing
         }
         connection.prepareStatement("INSERT INTO traversal_directories(path, fingerprint, ignore_fingerprint) VALUES (?, ?, ?)").use {
@@ -360,8 +364,63 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     fun resetTraversal() {
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM traversal_epoch")
+            it.executeUpdate("DELETE FROM traversal_repair")
         }
         pending++
+    }
+
+    fun repairDirectory(path: String) {
+        if (path.isEmpty()) {
+            resetTraversal()
+            return
+        }
+        connection.prepareStatement("INSERT OR REPLACE INTO traversal_repair(id, path) VALUES (1, ?)").use {
+            it.setString(1, path)
+            it.executeUpdate()
+        }
+        pending++
+    }
+
+    private fun repairSubtree(check: () -> Unit) {
+        val path = connection.createStatement().use {
+            it.executeQuery("SELECT path FROM traversal_repair WHERE id=1").use { rows ->
+                if (rows.next()) rows.getString(1) else return
+            }
+        }
+        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", workingTable)) {
+            val staged = table == workingTable
+            val column = if (staged) "sort_key" else "path"
+            connection.prepareStatement("""
+                DELETE FROM $table WHERE rowid IN (
+                    SELECT rowid FROM $table WHERE $column=? OR ($column>=? AND $column<?) LIMIT 2048
+                )
+            """.trimIndent()).use { statement ->
+                listOf(path, "$path/", "${path}0").forEachIndexed { index, value ->
+                    if (staged) statement.setBytes(index + 1, value.toByteArray(Charsets.UTF_16BE))
+                    else statement.setString(index + 1, value)
+                }
+                do {
+                    check()
+                    val deleted = statement.executeUpdate()
+                    connection.commit()
+                    pending = 0
+                } while (deleted > 0)
+            }
+        }
+        var ancestor = path.substringBeforeLast('/', "")
+        connection.prepareStatement("UPDATE traversal_directories SET complete=0, listing_offset=0 WHERE path=?").use { rewind ->
+            do {
+                check()
+                rewind.setString(1, ancestor)
+                rewind.executeUpdate()
+                deleteListing(ancestor, "traversal_native_positions")
+                if (ancestor.isEmpty()) break
+                ancestor = ancestor.substringBeforeLast('/', "")
+            } while (true)
+        }
+        connection.createStatement().use { it.executeUpdate("DELETE FROM traversal_repair WHERE id=1") }
+        pending++
+        flush()
     }
 
     fun listing(path: String, identity: String): InputStream? {
