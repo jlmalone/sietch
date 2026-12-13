@@ -230,6 +230,9 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
         if (directory) directories++
     }
 
+    fun entryAllowance(maximum: Int): Int =
+        minOf(maximum.toLong(), (limits?.entries ?: Long.MAX_VALUE) - newEntries).toInt()
+
     fun hashAllowance(bufferSize: Int): Int =
         minOf(bufferSize.toLong(), (limits?.bytesHashed ?: Long.MAX_VALUE) - bytesHashed).toInt()
 
@@ -329,6 +332,7 @@ private data class PublicationEvidence(
     fun validateFile(root: Path, file: PublicationFile, work: ObservationWork) {
         work.check()
         val path = publicationPath(root, file.path)
+        requireApfsAttachment(path)
         if (mountScope != null) {
             val scoped = linuxScopedMetadata(path)
             if (scoped != null && scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
@@ -511,7 +515,9 @@ private data class AssemblyCursor(
 )
 
 @Serializable
-private data class PublicationProgress(val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int)
+private data class PublicationProgress(
+    val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int, val nextBatchSize: Int = 32,
+)
 
 @Serializable
 private data class DirectoryValidationProgress(
@@ -709,12 +715,20 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
     }
     val workerCount = 4
     val batchSize = 128
-    val workers = if (!resumable && fileCount >= batchSize) Executors.newFixedThreadPool(workerCount) { task ->
+    val workers = if (fileCount >= batchSize) Executors.newFixedThreadPool(workerCount) { task ->
         Thread(task, "sietch-file-validation").apply {
             isDaemon = true
             priority = Thread.MIN_PRIORITY
         }
     } else null
+    var activeBatch = 0
+    fun defer(failure: ObservationBudgetReached): Nothing {
+        if (resumable && activeBatch > 1) cursor = cursor.copy(nextBatchSize = activeBatch / 2)
+        if (cursor != persisted) {
+            try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
+        }
+        throw failure
+    }
     try {
         FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
             val size = channel.size()
@@ -725,8 +739,11 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             channel.position(cursor.offset)
             DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
                 while (cursor.checkedFiles < fileCount) {
-                    // Amortize submissions and joins across each bounded live batch.
-                    val count = if (workers == null) 1 else minOf(batchSize, fileCount - cursor.checkedFiles)
+                    val maximum = if (workers == null) 1 else if (resumable) cursor.nextBatchSize.coerceIn(1, 32) else batchSize
+                    val available = minOf(maximum, fileCount - cursor.checkedFiles)
+                    val count = if (resumable) work.entryAllowance(available) else available
+                    if (count == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
+                    activeBatch = count
                     var offset = cursor.offset
                     val batch = List(count) {
                         work.entry(directory = false, charge = resumable)
@@ -743,7 +760,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         offset += Int.SIZE_BYTES + length
                         decodePublicationFileRecord(bytes, binary = encodedLength < 0)
                     }
-                    if (workers == null) {
+                    if (workers == null || count == 1) {
                         pending.evidence.validateFile(root, batch.single(), work)
                     } else {
                         val tasks = (0 until minOf(workerCount, count)).map { worker ->
@@ -763,23 +780,23 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
                     }
                     cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
+                    activeBatch = 0
                     if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
                 }
                 if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
             }
         }
     } catch (_: TimeoutException) {
-        throw ObservationBudgetReached("File validation time budget exhausted")
+        defer(ObservationBudgetReached("File validation time budget exhausted"))
     } catch (failure: ExecutionException) {
-        throw (failure.cause ?: failure)
+        val cause = failure.cause ?: failure
+        if (cause is ObservationBudgetReached) defer(cause)
+        throw cause
     } catch (failure: InterruptedException) {
         Thread.currentThread().interrupt()
         throw IOException("File validation interrupted", failure)
     } catch (failure: ObservationBudgetReached) {
-        if (cursor != persisted) {
-            try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
-        }
-        throw failure
+        defer(failure)
     } finally {
         workers?.shutdownNow()
     }
