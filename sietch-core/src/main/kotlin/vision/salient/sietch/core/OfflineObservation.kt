@@ -377,13 +377,14 @@ private data class PublicationEvidence(
         val path = publicationPath(root, file.path)
         requireApfsAttachment(path)
         val parent = file.path.substringBeforeLast('/', "")
-        if (requireVerityFiles) {
-            val scoped = checkedVerityFile(path, device, requireNotNull(mountScope))
-            if (scoped.fingerprint != file.fingerprint || scoped.size != file.size) throw FileEvidenceChanged(file.path)
-            return
-        }
+        if (requireVerityFiles && mountScope == null) throw TraversalChanged("Sealed file mount evidence is missing")
         if (mountScope != null) {
-            val scoped = linuxScopedMetadata(path) ?: throw DirectoryEvidenceChanged(parent)
+            val scoped = try {
+                if (requireVerityFiles) checkedVerityFile(path, device, mountScope)
+                else linuxScopedMetadata(path, reportPathErrors = true) ?: throw DirectoryEvidenceChanged(parent)
+            } catch (_: NoSuchFileException) {
+                throw DirectoryEvidenceChanged(parent)
+            }
             if (scoped.mountId.toString() != mountScope.substringAfterLast('/') || scoped.device.toString() != device) {
                 throw DirectoryEvidenceChanged(parent)
             }
@@ -434,7 +435,8 @@ private data class PublicationEvidence(
                 requireApfsAttachment(path)
                 if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(path)
                 val matched = if (mountScope != null) {
-                    val scoped = linuxScopedMetadata(path, directory = true) ?: throw DirectoryEvidenceChanged(directory.path)
+                    val scoped = linuxScopedMetadata(path, directory = true, reportPathErrors = true)
+                        ?: throw DirectoryEvidenceChanged(directory.path)
                     scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
                         scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
                 } else {
@@ -1595,7 +1597,7 @@ private fun scopedHashIdentity(mountScope: String, requireVerityFiles: Boolean) 
 }
 
 private fun checkedVerityFile(path: Path, device: String, scope: String): LinuxScopedMetadata {
-    val metadata = linuxScopedMetadata(path)
+    val metadata = linuxScopedMetadata(path, reportPathErrors = true)
         ?: throw IOException("Sealed file validation could not read scoped kernel metadata")
     if (metadata.mountId.toString() != scope.substringAfterLast('/') || metadata.device.toString() != device) {
         throw TraversalChanged("Sealed file is outside the enrolled mount")
