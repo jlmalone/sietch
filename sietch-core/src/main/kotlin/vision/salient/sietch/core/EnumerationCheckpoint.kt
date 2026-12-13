@@ -594,14 +594,16 @@ internal class EnumerationCheckpoint(
         }
     }
 
-    fun stagedFilePage(after: String?): List<ObservedFile> {
+    data class StagedFile(val observation: ObservedFile, val newPath: Boolean)
+
+    fun stagedFilePage(after: String?): List<StagedFile> {
         val filter = if (after == null) "" else "WHERE sort_key>?"
-        return connection.prepareStatement("SELECT observation FROM $workingTable $filter ORDER BY sort_key LIMIT 128").use { statement ->
+        return connection.prepareStatement("SELECT observation, differs=2 FROM $workingTable $filter ORDER BY sort_key LIMIT 128").use { statement ->
             if (after != null) statement.setBytes(1, after.toByteArray(Charsets.UTF_16BE))
             statement.executeQuery().use { rows ->
                 buildList {
                     while (rows.next()) {
-                        add(Json.decodeFromString<ObservedFile>(rows.getString(1)))
+                        add(StagedFile(Json.decodeFromString<ObservedFile>(rows.getString(1)), rows.getBoolean(2)))
                     }
                 }
             }

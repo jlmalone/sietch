@@ -584,6 +584,7 @@ private data class PublicationEvidence(
 private data class PendingPublication(
     val baseRevision: Long?, val baseObservedAt: String?, val baseIdentity: String?, val stagedIdentity: String,
     val evidence: PublicationEvidence, val fileIndexIdentity: String, val summary: ObservationSummary, val unchanged: Boolean,
+    val newPaths: Int? = null,
 )
 
 @Serializable
@@ -613,6 +614,7 @@ private data class PublicationResult<T>(
 private data class AssemblyCursor(
     val observationKey: String, val indexKey: String,
     val rows: Int, val lastPath: String?, val observationBytes: Long, val indexBytes: Long,
+    val newPaths: Int? = null,
 )
 
 @Serializable
@@ -729,6 +731,7 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
     } else null
     val reusable = saved?.takeIf {
         it.rows in 0..seed.fileCount && (it.lastPath == null) == (it.rows == 0) &&
+            (it.newPaths == null || it.newPaths in 0..it.rows) &&
             it.observationBytes > 0 && it.indexBytes >= 0 && (it.indexBytes == 0L) == (it.rows == 0) &&
             Files.isRegularFile(files.observation, NOFOLLOW_LINKS) && Files.isRegularFile(files.fileIndex, NOFOLLOW_LINKS) &&
             it.observationKey == assemblyFileKey(files.observation) && it.indexKey == assemblyFileKey(files.fileIndex) &&
@@ -743,7 +746,8 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
         val prefix = header.removeSuffix("[]}") + "["
         replaceObservation(files.observation, prefix)
         replaceObservation(files.fileIndex, "")
-        AssemblyCursor(assemblyFileKey(files.observation), assemblyFileKey(files.fileIndex), 0, null, Files.size(files.observation), 0)
+        AssemblyCursor(assemblyFileKey(files.observation), assemblyFileKey(files.fileIndex), 0, null,
+            Files.size(files.observation), 0, newPaths = 0)
             .also { replaceObservation(files.assemblyCursor, Json.encodeToString(AssemblyCursor.serializer(), it)) }
     }
     var cursor = start
@@ -771,7 +775,7 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
                     work.check()
                     val page = checkpoint.stagedFilePage(cursor.lastPath)
                     if (page.isEmpty()) throw TraversalChanged("Catalog assembly is missing staged rows")
-                    for (file in page) {
+                    for ((file, newPath) in page) {
                         work.check()
                         if (cursor.rows >= seed.fileCount) {
                             throw TraversalChanged("Invalid staged catalog assembly row")
@@ -781,7 +785,8 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
                             output.write(Json.encodeToString(ObservedFile.serializer(), file).encodeToByteArray())
                         }
                         records.writePublicationFileRecord(file)
-                        cursor = cursor.copy(rows = cursor.rows + 1, lastPath = file.relativePath)
+                        cursor = cursor.copy(rows = cursor.rows + 1, lastPath = file.relativePath,
+                            newPaths = cursor.newPaths?.let { if (newPath) it + 1 else it })
                     }
                     if (cursor.rows - persistedRows >= CATALOG_ASSEMBLY_CHECKPOINT_ROWS) persist()
                 }
@@ -801,6 +806,7 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
         val pending = PendingPublication(
             seed.baseRevision, seed.baseObservedAt, seed.baseIdentity, stagedIdentity(files.observation),
             seed.evidence, stagedIdentity(files.fileIndex), seed.header.summary(seed.fileCount), seed.unchanged,
+            cursor.newPaths,
         )
         writePublicationFile(file, PendingPublication.serializer(), pending, work)
     }
@@ -1434,8 +1440,11 @@ private fun <T : Any> resumePublication(
             if (!pending.unchanged && enumeration != null && Files.getFileStore(root).type() in setOf("ext2", "ext4")) {
                 validationPhase = "known file omission verification"
                 if (enumeration.hasPublishedRows(baseIdentity)) {
-                    val allPriorPathsPresent = pending.evidence.countsNewExtPaths &&
-                        summary.fileCount.toLong() - enumeration.stagedNewFileCount() == base?.fileCount?.toLong()
+                    val allPriorPathsPresent = if (pending.evidence.countsNewExtPaths) {
+                        val newPaths = pending.newPaths?.takeIf { it in 0..summary.fileCount }?.toLong()
+                            ?: enumeration.stagedNewFileCount()
+                        summary.fileCount.toLong() - newPaths == base?.fileCount?.toLong()
+                    } else false
                     if (!allPriorPathsPresent) requireKnownFilesAccountedFor(root, pending, enumeration, work, files.omissionProgress)
                 }
             }
