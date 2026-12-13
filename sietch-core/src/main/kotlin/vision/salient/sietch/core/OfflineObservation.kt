@@ -308,6 +308,30 @@ private data class PublicationEvidence(
         return root
     }
 
+    fun validateFile(root: Path, file: PublicationFile, work: ObservationWork) {
+        work.check()
+        val path = publicationPath(root, file.path)
+        if (mountScope != null) {
+            val scoped = linuxScopedMetadata(path)
+            if (scoped != null && scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
+                scoped.device.toString() == device && scoped.fingerprint == file.fingerprint && scoped.size == file.size
+            ) return
+        }
+        val parent = file.path.substringBeforeLast('/', "")
+        if (!matchesScopedMount(path, mountScope)) throw DirectoryEvidenceChanged(parent)
+        val indicators = try {
+            changeIndicators(path, regularOnly = true)
+        } catch (_: NoSuchFileException) {
+            throw DirectoryEvidenceChanged(parent)
+        } catch (_: UnsupportedObservationEntry) {
+            throw DirectoryEvidenceChanged(parent)
+        }
+        if (indicators.device.toString() != device) throw DirectoryEvidenceChanged(parent)
+        if (indicators.fingerprint != file.fingerprint || indicators.size != file.size) {
+            throw FileEvidenceChanged(file.path)
+        }
+    }
+
     fun validate(
         resolveRoot: () -> Path, work: ObservationWork, checkpoint: EnumerationCheckpoint? = null,
         progress: Path? = null,
@@ -656,33 +680,6 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
         persisted = cursor
     }
-    fun validateFile(file: PublicationFile) {
-        work.check()
-        val path = publicationPath(root, file.path)
-        val mountScope = pending.evidence.mountScope
-        if (mountScope != null) {
-            val scoped = linuxScopedMetadata(path)
-            if (scoped != null && scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
-                scoped.device.toString() == pending.evidence.device && scoped.fingerprint == file.fingerprint && scoped.size == file.size
-            ) return
-        }
-        if (!matchesScopedMount(path, mountScope)) {
-            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
-        }
-        val indicators = try {
-            changeIndicators(path, regularOnly = true)
-        } catch (_: NoSuchFileException) {
-            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
-        } catch (_: UnsupportedObservationEntry) {
-            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
-        }
-        if (indicators.device.toString() != pending.evidence.device) {
-            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
-        }
-        if (indicators.fingerprint != file.fingerprint || indicators.size != file.size) {
-            throw FileEvidenceChanged(file.path)
-        }
-    }
     val workerCount = 4
     val batchSize = 128
     val workers = if (!resumable && fileCount >= batchSize) Executors.newFixedThreadPool(workerCount) { task ->
@@ -720,14 +717,14 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         decodePublicationFileRecord(bytes, binary = encodedLength < 0)
                     }
                     if (workers == null) {
-                        validateFile(batch.single())
+                        pending.evidence.validateFile(root, batch.single(), work)
                     } else {
                         val tasks = (0 until minOf(workerCount, count)).map { worker ->
                             workers.submit(Callable<List<String>> {
                                 buildList {
                                     for (index in worker until count step workerCount) {
                                         try {
-                                            validateFile(batch[index])
+                                            pending.evidence.validateFile(root, batch[index], work)
                                         } catch (changed: FileEvidenceChanged) {
                                             add(changed.relativeFile)
                                         }
@@ -947,15 +944,22 @@ private fun <T : Any> observeRootResult(
                         originId, rootId, base, currentIdentity, { previous }, resolveRoot, work, checkpoint, enumeration,
                     ).let { result ->
                         freshTraversal = !result.resumedTraversal
+                        fun validateUnboundedResult() {
+                            val root = result.evidence.checkedRoot(resolveRoot)
+                            for (file in result.observation.files) {
+                                result.evidence.validateFile(root, PublicationFile(file.relativePath, file.size, file.fingerprint), work)
+                            }
+                            result.evidence.validate(resolveRoot, work)
+                        }
                         when {
                             result.unchanged && enumeration == null -> {
-                                result.evidence.validate(resolveRoot, work, enumeration)
+                                validateUnboundedResult()
                                 val summary = requireNotNull(base)
                                 PublicationResult(summary, resultOf(summary) { requireNotNull(previous) }, result.evidence.mountScope)
                             }
                             enumeration == null -> {
                                 replaceObservationFile(current, beforePublish = {
-                                    result.evidence.validate(resolveRoot, work)
+                                    validateUnboundedResult()
                                 }) { file -> writePublicationFile(file, RootObservation.serializer(), result.observation, work) }
                                 val summary = result.observation.summary()
                                 PublicationResult(summary, resultOf(summary) { result.observation })
