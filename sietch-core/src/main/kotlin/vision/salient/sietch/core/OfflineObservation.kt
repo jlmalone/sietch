@@ -2689,7 +2689,9 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
     work.check()
     state.recordPriorityCaptureStarted()
     try {
-        val linuxDirectory = linuxFindDirectory(path)
+        // A portable request must capture with the same reader that produced
+        // its saved prefix. Native enumeration can return a different order.
+        val linuxDirectory = if (request.native) linuxFindDirectory(path) else null
         if (linuxDirectory != null) {
             if (linuxDirectory.fingerprint != request.fingerprint ||
                 (scope != null && linuxDirectory.mountId.toString() != scope.substringAfterLast('/'))
