@@ -1402,7 +1402,9 @@ private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
         }?.get("APFSSnapshotUUID")?.textContent
         val uuid = direct ?: mountedSnapshotUuid(work, mount) ?: return null
         if (darwinSnapshotMount(path) != mount || !darwinHasNoNestedMounts(path.toRealPath())) return null
-        UUID.fromString(uuid).toString()
+        // Bind retained validation to the observed snapshot attachment as
+        // well as its UUID. Older UUID-only candidates must be rebuilt.
+        "${UUID.fromString(uuid)}/${mount.filesystemId}/${mount.source}/${mount.mountPoint}"
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: InterruptedException) {
