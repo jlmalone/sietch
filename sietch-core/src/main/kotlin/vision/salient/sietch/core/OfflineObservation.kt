@@ -9,6 +9,8 @@ import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.FilterOutputStream
 import java.io.FilterInputStream
 import java.io.ByteArrayOutputStream
@@ -212,8 +214,92 @@ private data class PublicationEvidence(
 @Serializable
 private data class PendingPublication(
     val baseRevision: Long?, val baseObservedAt: String?, val stagedIdentity: String,
-    val evidence: PublicationEvidence,
+    val evidence: PublicationEvidence, val fileIndexIdentity: String, val fileCount: Int,
 )
+
+@Serializable
+private data class PublicationProgress(val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int)
+
+@Serializable
+private data class PublicationFile(val path: String, val size: Long, val fingerprint: String)
+
+private class PublicationFiles(state: Path) {
+    val observation: Path = state.resolve("pending-observation.json")
+    val marker: Path = state.resolve("pending-publication.json")
+    val fileIndex: Path = state.resolve("pending-file-evidence.bin")
+    val progress: Path = state.resolve("pending-file-validation.json")
+
+    fun discard() {
+        Files.deleteIfExists(marker)
+        Files.deleteIfExists(progress)
+        Files.deleteIfExists(fileIndex)
+        Files.deleteIfExists(observation)
+    }
+}
+
+private const val MAX_PUBLICATION_FILE_RECORD = 1024 * 1024
+
+private fun writePublicationIndex(path: Path, files: List<ObservedFile>, work: ObservationWork) {
+    DataOutputStream(Files.newOutputStream(path).buffered(64 * 1024)).use { output ->
+        for (file in files) {
+            work.check()
+            val record = PublicationFile(file.relativePath, file.size, file.fingerprint)
+            val bytes = Json.encodeToString(PublicationFile.serializer(), record).encodeToByteArray()
+            if (bytes.size > MAX_PUBLICATION_FILE_RECORD) throw IOException("Pending file record exceeds size limit")
+            output.writeInt(bytes.size)
+            output.write(bytes)
+        }
+        work.check()
+    }
+}
+
+private fun validatePendingFiles(pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork) {
+    if (pending.fileCount < 0 || pending.fileIndexIdentity != stagedIdentity(files.fileIndex)) {
+        throw IOException("Pending observation file index changed")
+    }
+    val start = if (Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
+        readPublicationFile(files.progress, PublicationProgress.serializer(), work)
+            .takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
+    } else null
+    var cursor = start ?: PublicationProgress(pending.fileIndexIdentity, 0, 0)
+    fun persist() {
+        replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
+    }
+    try {
+        FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
+            val size = channel.size()
+            if (cursor.offset !in 0..size || cursor.checkedFiles !in 0..pending.fileCount ||
+                (cursor.offset == 0L) != (cursor.checkedFiles == 0) ||
+                (cursor.offset == size) != (cursor.checkedFiles == pending.fileCount)
+            ) throw IOException("Invalid pending observation validation cursor")
+            channel.position(cursor.offset)
+            DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
+                while (cursor.checkedFiles < pending.fileCount) {
+                    work.entry(directory = false)
+                    val length = input.readInt()
+                    if (length !in 1..MAX_PUBLICATION_FILE_RECORD || size - cursor.offset < Int.SIZE_BYTES + length) {
+                        throw IOException("Invalid pending observation file record")
+                    }
+                    val bytes = ByteArray(length)
+                    input.readFully(bytes)
+                    val file = Json.decodeFromString(PublicationFile.serializer(), bytes.decodeToString(throwOnInvalidSequence = true))
+                    val indicators = changeIndicators(publicationPath(root, file.path), regularOnly = true)
+                    if (indicators.fingerprint != file.fingerprint || indicators.size != file.size ||
+                        indicators.device.toString() != pending.evidence.device
+                    ) throw IOException("Pending observation file changed")
+                    cursor = cursor.copy(offset = cursor.offset + Int.SIZE_BYTES + length, checkedFiles = cursor.checkedFiles + 1)
+                }
+                if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
+            }
+        }
+    } catch (failure: ObservationBudgetReached) {
+        if (cursor != start) {
+            try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
+        }
+        throw failure
+    }
+    if (cursor != start) persist()
+}
 
 private fun publicationPath(root: Path, relative: String): Path {
     val suffix = Path.of(relative)
@@ -291,8 +377,7 @@ fun observeRoot(
         val lock = channel.tryLock() ?: throw IOException("A scan is already running")
         lock.use {
             val current = state.resolve("observation.json")
-            val staged = state.resolve("pending-observation.json")
-            val marker = state.resolve("pending-publication.json")
+            val pendingFiles = PublicationFiles(state)
             val checkpointPath = state.resolve("verified-checkpoint.json")
             val checkpoint = ObservationCheckpoint(checkpointPath)
             val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
@@ -304,7 +389,7 @@ fun observeRoot(
                     work.check()
                     require(previous == null || previous.originId == originId && previous.rootId == rootId)
                     val resumed = if (limits == null) null else resumePublication(
-                        originId, rootId, previous, current, staged, marker, work, resolveRoot,
+                        originId, rootId, previous, current, pendingFiles, work, resolveRoot,
                     )
                     val observation = resumed ?: collectObservation(
                         originId, rootId, previous, resolveRoot, work, checkpoint, enumeration,
@@ -315,24 +400,27 @@ fun observeRoot(
                                 result.evidence.validate(resolveRoot, work)
                             }) { file -> writePublicationFile(file, RootObservation.serializer(), result.observation, work) }
                             else -> {
-                                Files.deleteIfExists(marker)
-                                replaceObservationFile(staged) { file ->
+                                pendingFiles.discard()
+                                replaceObservationFile(pendingFiles.observation) { file ->
                                     writePublicationFile(file, RootObservation.serializer(), result.observation, work)
                                 }
-                                replaceObservationFile(marker) { file ->
+                                replaceObservationFile(pendingFiles.fileIndex) { file ->
+                                    writePublicationIndex(file, result.observation.files, work)
+                                }
+                                replaceObservationFile(pendingFiles.marker) { file ->
                                     val pending = PendingPublication(
-                                        previous?.revision, previous?.observedAt, stagedIdentity(staged), result.evidence,
+                                        previous?.revision, previous?.observedAt, stagedIdentity(pendingFiles.observation),
+                                        result.evidence, stagedIdentity(pendingFiles.fileIndex), result.observation.files.size,
                                     )
                                     writePublicationFile(file, PendingPublication.serializer(), pending, work)
                                 }
                                 result.evidence.validate(resolveRoot, work)
-                                Files.move(staged, current, ATOMIC_MOVE, REPLACE_EXISTING)
+                                Files.move(pendingFiles.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
                             }
                         }
                         result.observation
                     }
-                    runCatching { Files.deleteIfExists(marker) }
-                    runCatching { Files.deleteIfExists(staged) }
+                    runCatching { pendingFiles.discard() }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
                     runCatching { enumeration?.finishScan(pruneListings = resumed == null) }
                     runCatching { Files.deleteIfExists(checkpointPath) }
@@ -361,30 +449,27 @@ private data class CollectedObservation(
 )
 
 private fun resumePublication(
-    originId: String, rootId: String, previous: RootObservation?, current: Path, staged: Path, marker: Path,
+    originId: String, rootId: String, previous: RootObservation?, current: Path, files: PublicationFiles,
     work: ObservationWork, resolveRoot: () -> Path,
 ): RootObservation? {
-    if (Files.notExists(marker, NOFOLLOW_LINKS)) return null
+    if (Files.notExists(files.marker, NOFOLLOW_LINKS)) return null
     val candidate = try {
-        if (!Files.isRegularFile(marker, NOFOLLOW_LINKS)) throw IOException("Invalid pending publication marker")
-        val pending = readPublicationFile(marker, PendingPublication.serializer(), work)
+        if (!Files.isRegularFile(files.marker, NOFOLLOW_LINKS)) throw IOException("Invalid pending publication marker")
+        val pending = readPublicationFile(files.marker, PendingPublication.serializer(), work)
         if (pending.baseRevision != previous?.revision || pending.baseObservedAt != previous?.observedAt ||
-            pending.stagedIdentity != stagedIdentity(staged)
+            pending.stagedIdentity != stagedIdentity(files.observation)
         ) throw IOException("Pending observation no longer matches its base or staged file")
-        val observation = readPublicationFile(staged, RootObservation.serializer(), work)
-        if (observation.originId != originId || observation.rootId != rootId ||
-            observation.revision != Math.addExact(previous?.revision ?: 0L, 1L)
-        ) throw IOException("Pending observation no longer matches its enrolled root")
         val root = pending.evidence.checkedRoot(resolveRoot)
-        for (file in observation.files) {
-            work.check()
-            val indicators = changeIndicators(publicationPath(root, file.relativePath), regularOnly = true)
-            if (indicators.fingerprint != file.fingerprint || indicators.size != file.size ||
-                indicators.device.toString() != pending.evidence.device
-            ) throw IOException("Pending observation file changed")
-        }
+        validatePendingFiles(pending, files, root, work)
+        val observation = readPublicationFile(files.observation, RootObservation.serializer(), work)
+        if (observation.originId != originId || observation.rootId != rootId ||
+            observation.revision != Math.addExact(previous?.revision ?: 0L, 1L) ||
+            observation.files.size != pending.fileCount
+        ) throw IOException("Pending observation no longer matches its enrolled root")
         pending.evidence.validate(resolveRoot, work)
-        if (pending.stagedIdentity != stagedIdentity(staged)) throw IOException("Pending observation file was replaced")
+        if (pending.stagedIdentity != stagedIdentity(files.observation) ||
+            pending.fileIndexIdentity != stagedIdentity(files.fileIndex)
+        ) throw IOException("Pending observation files were replaced")
         work.check()
         observation
     } catch (failure: ObservationBudgetReached) {
@@ -393,11 +478,10 @@ private fun resumePublication(
         if (Thread.currentThread().isInterrupted) throw failure
         // An invalid candidate is disposable. The previous published root
         // remains authoritative and the next traversal can still reuse hashes.
-        Files.deleteIfExists(marker)
-        Files.deleteIfExists(staged)
+        files.discard()
         return null
     }
-    Files.move(staged, current, ATOMIC_MOVE, REPLACE_EXISTING)
+    Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
     return candidate
 }
 

@@ -40,6 +40,20 @@ cd Sietch
 
 ## Usage
 
+### Bounded Offline Observations
+
+A completed traversal can stage a candidate for publication in a later
+cycle. Sietch checkpoints file metadata validation against that candidate's
+file index. The cursor advances only after checking the file's recorded
+identity, metadata, and device. Before publishing, Sietch also rechecks
+directory membership evidence, ignore rules, and the enrolled root.
+Until publication, the prior observation remains available.
+
+File byte-verification times describe when those bytes were hashed. In-place
+edits can occur after metadata checks, so transfer cleanup still requires
+independent current byte verification. Final directory and ignore checks and
+decoding the staged observation each have to fit within a cycle.
+
 ### IPFS-Aware Indexing (New)
 
 ```bash
