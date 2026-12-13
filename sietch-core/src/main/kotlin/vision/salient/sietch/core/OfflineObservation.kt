@@ -2181,9 +2181,9 @@ private fun walkListed(
         throw DirectoryEvidenceChanged(relative, "Cached listing needed by a traversal cursor is unavailable")
     } else if (pageBackend != null && enumeration != null && tryNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
-    } else if (native && enumeration?.streamsNativeListing(relative) == true) {
+    } else if (native && work.canStartNativeListing() && enumeration?.streamsNativeListing(relative) == true) {
         streamFind(enumeration, path)
-    } else if (native) {
+    } else if (native && work.canStartNativeListing()) {
         var persisted = false
         readNativeListing(path, work, captureTimedOut = {
             enumeration?.rememberStreamingListing(relative)
