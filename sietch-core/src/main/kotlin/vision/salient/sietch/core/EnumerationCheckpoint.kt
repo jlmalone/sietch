@@ -86,6 +86,7 @@ internal class EnumerationCheckpoint(
                     id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, native INTEGER NOT NULL
                 )
             """.trimIndent())
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_capture_turn (id INTEGER PRIMARY KEY CHECK(id=1))")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_rejected_native_directories (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
@@ -372,12 +373,30 @@ internal class EnumerationCheckpoint(
             }
         }
 
-    fun finishPriorityCapture(path: String) {
+    fun takeTraversalTurn(): Boolean {
+        val removed = connection.createStatement().use { it.executeUpdate("DELETE FROM traversal_capture_turn") }
+        if (removed == 0) return false
+        pending += removed
+        flush()
+        return true
+    }
+
+    fun recordPriorityCaptureStarted() {
+        connection.createStatement().use {
+            pending += it.executeUpdate("INSERT OR IGNORE INTO traversal_capture_turn VALUES (1)")
+        }
+        flush()
+    }
+
+    fun finishPriorityCapture(path: String, keepTraversalTurn: Boolean = false) {
         for (table in listOf("traversal_priority_capture", "traversal_capture_queue")) {
             connection.prepareStatement("DELETE FROM $table WHERE path=?").use {
                 it.setString(1, path)
                 pending += it.executeUpdate()
             }
+        }
+        if (!keepTraversalTurn) connection.createStatement().use {
+            pending += it.executeUpdate("DELETE FROM traversal_capture_turn")
         }
         flush()
     }
@@ -638,6 +657,7 @@ internal class EnumerationCheckpoint(
             it.executeUpdate("DELETE FROM traversal_repair_rewind")
             it.executeUpdate("DELETE FROM traversal_priority_capture")
             it.executeUpdate("DELETE FROM traversal_capture_queue")
+            it.executeUpdate("DELETE FROM traversal_capture_turn")
         }
         pending++
     }

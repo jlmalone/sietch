@@ -209,6 +209,13 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     private var bytesHashed = 0L
     private var listingSpoolBytes = 0L
     private var nativeListings = 0
+    private var priorityCaptureConsidered = false
+
+    fun considerPriorityCapture(): Boolean {
+        if (priorityCaptureConsidered) return false
+        priorityCaptureConsidered = true
+        return true
+    }
 
     fun canStartNativeListing(): Boolean = nativeListings < 8
 
@@ -2502,6 +2509,9 @@ private fun walkListed(
 private class ListingCaptureFull : IOException("Directory listing exceeds the spool budget")
 
 private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCheckpoint, work: ObservationWork) {
+    work.check()
+    if (!work.considerPriorityCapture()) return
+    if (state.takeTraversalTurn()) return
     val request = state.pendingPriorityCapture() ?: return
     val path = publicationPath(root, request.path)
     fun matches(): Boolean = try {
@@ -2530,6 +2540,8 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
             state.recordCompletedSpool(request.path, request.fingerprint, spool.size, spool::retain)
         }
     }
+    work.check()
+    state.recordPriorityCaptureStarted()
     try {
         val linuxDirectory = linuxFindDirectory(path)
         if (linuxDirectory != null) {
@@ -2567,7 +2579,7 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         // The ordinary streaming path remains selected for this directory.
     } catch (failure: ObservationBudgetReached) {
         // Release this request after its attempt so other directories can advance.
-        state.finishPriorityCapture(request.path)
+        state.finishPriorityCapture(request.path, keepTraversalTurn = true)
         throw failure
     }
     state.finishPriorityCapture(request.path)
