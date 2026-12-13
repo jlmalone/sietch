@@ -196,10 +196,12 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     }
 
     fun reserveListingSpool(bytes: Int): Boolean {
-        if (listingSpoolBytes + bytes > 64L * 1024 * 1024) return false
+        if (bytes > listingSpoolRemaining()) return false
         listingSpoolBytes += bytes
         return true
     }
+
+    fun listingSpoolRemaining(): Long = 64L * 1024 * 1024 - listingSpoolBytes
 
     fun releaseListingSpool(bytes: Long) { listingSpoolBytes -= bytes }
 
@@ -2035,7 +2037,9 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
     }
     try {
         if (request.native) {
-            readNativeListing(path, work, captureTimedOut = {}, stream = { throw ListingCaptureFull() }, consume = ::retain)
+            ListingSpool(work).use { spool ->
+                if (spool.captureNative(path)) retain(spool)
+            }
         } else {
             ListingSpool(work).use { spool ->
                 Files.newDirectoryStream(path).use { children ->
@@ -2072,6 +2076,33 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         size += length
         output.write(bytes, 0, length)
         return true
+    }
+
+    fun captureNative(directory: Path): Boolean {
+        check(size == 0L)
+        work.check()
+        val blocks = work.listingSpoolRemaining() / 512
+        if (blocks == 0L) return false
+        // POSIX sh applies the file limit to find itself. The shell is replaced
+        // by find, so the owned process remains the only writer to the spool.
+        val process = ProcessBuilder(
+            "/bin/sh", "-c", "ulimit -f \"\$1\" && shift && exec \"\$@\"", "sietch-listing", blocks.toString(),
+            "/usr/bin/find", "-x", ".", "-mindepth", "1", "-maxdepth", "1", "-print0",
+        ).directory(directory.toFile()).redirectOutput(path.toFile())
+            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        try {
+            if (!process.waitFor(work.nativeListingMillis(), TimeUnit.MILLISECONDS)) {
+                throw ObservationBudgetReached("Priority directory capture timed out")
+            }
+            work.check()
+            if (process.exitValue() != 0) return false
+            val captured = channel.size()
+            if (captured !in 0L..(blocks * 512) || !work.reserveListingSpool(captured.toInt())) return false
+            size = captured
+            return true
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+        }
     }
 
     fun rewind(): InputStream {
