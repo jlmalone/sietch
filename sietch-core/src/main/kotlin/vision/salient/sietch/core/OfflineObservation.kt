@@ -1266,7 +1266,7 @@ private fun collectObservation(
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
     val readOnlyLinuxPaging = os == "Linux" &&
-        filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs")
+        filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
     if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
@@ -1825,7 +1825,7 @@ private fun walkListed(
             }
             val reader = NativeDirectoryPages.open(path, backend)
             if (reader == null) {
-                if (backend.isIso9660) throw IOException("ISO 9660 directory reader is unavailable")
+                if (backend.requiresDirectorySizeAtEnd) throw IOException("Required native directory reader is unavailable")
                 if (cursor != null || partial != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
                 return false
             }
@@ -1889,7 +1889,7 @@ private fun walkListed(
         return try {
             walkNativePages(state, backend)
         } catch (failure: NativeCursorUnavailable) {
-            if (backend.isIso9660) throw IOException("Unable to verify ISO 9660 directory position", failure)
+            if (backend.requiresDirectorySizeAtEnd) throw IOException("Unable to verify native directory position", failure)
             state.rejectDirectoryCursor(relative, identity)
             state.rememberStreamingListing(relative)
             throw DirectoryEvidenceChanged(

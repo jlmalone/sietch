@@ -48,6 +48,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_ISO9660_ARM64("c", "getdents64", 0x0008C000),
     LINUX_EROFS_X64("c", "getdents64", 0x000B0000),
     LINUX_EROFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_SQUASHFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_SQUASHFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_F2FS_X64("c", "getdents64", 0x000B0000),
     LINUX_F2FS_ARM64("c", "getdents64", 0x0008C000);
 
@@ -62,7 +64,9 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isDarwin: Boolean get() = this == DARWIN_APFS || readOnlyDarwinFilesystem != null
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
-    val isIso9660: Boolean get() = this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
+    val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
+    val requiresDirectorySizeAtEnd: Boolean
+        get() = isSquashfs || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
     val hasDarwinDirectoryHint: Boolean get() = this == DARWIN_NTFS_READ_ONLY || this == DARWIN_HFS_READ_ONLY
     val usesTerminalCursor: Boolean get() = isZfs || hasDarwinDirectoryHint
 
@@ -83,6 +87,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "iso9660" && architecture in setOf("aarch64", "arm64") -> LINUX_ISO9660_ARM64
                 os == "Linux" && filesystem == "erofs" && architecture in setOf("amd64", "x86_64") -> LINUX_EROFS_X64
                 os == "Linux" && filesystem == "erofs" && architecture in setOf("aarch64", "arm64") -> LINUX_EROFS_ARM64
+                os == "Linux" && filesystem == "squashfs" && architecture in setOf("amd64", "x86_64") -> LINUX_SQUASHFS_X64
+                os == "Linux" && filesystem == "squashfs" && architecture in setOf("aarch64", "arm64") -> LINUX_SQUASHFS_ARM64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
                 os == "Linux" && filesystem == "f2fs" && architecture in setOf("amd64", "x86_64") -> LINUX_F2FS_X64
@@ -313,12 +319,14 @@ internal class NativeDirectoryPages private constructor(
             throw NativeCursorUnavailable("Native directory page started at an unexpected position")
         }
         if (count == 0L) {
-            if (backend.isIso9660) {
-                // Linux isofs can return zero after a failed block read.
+            if (backend.requiresDirectorySizeAtEnd) {
+                // Linux isofs and SquashFS can return zero after a read failure.
                 val position = seek.invokeLong(arrayOf(descriptor, 0L, 1))
                 val directorySize = seek.invokeLong(arrayOf(descriptor, 0L, 2))
-                if (directorySize < 0 || position < directorySize || position < offset) {
-                    throw IOException("ISO 9660 listing stopped before the directory end")
+                if (directorySize < 0 || position < directorySize || position < offset ||
+                    (backend.isSquashfs && position != directorySize)
+                ) {
+                    throw IOException("Native listing did not establish the directory end")
                 }
             }
             if (!darwin || buffer.getInt(payloadLimit) and 1 != 0) return null

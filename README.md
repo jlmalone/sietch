@@ -167,6 +167,13 @@ page before advancing from a saved offset. Final publication validation
 still runs within one cycle.
 [Linux EROFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/erofs/dir.c)
 
+Read-only Linux SquashFS mounts with a unique mount ID use the same
+directory checkpoint rules. Sietch checks that the final open descriptor
+position equals the directory size because an I/O failure can return
+zero before that boundary. Final publication validation still runs
+within one cycle.
+[Linux SquashFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/squashfs/dir.c)
+
 Linux tmpfs roots on x86-64 or arm64 use the same mount and boot
 binding. A saved directory position is reusable when the cursor
 advances and replay of the preceding page matches. A rejected cursor
