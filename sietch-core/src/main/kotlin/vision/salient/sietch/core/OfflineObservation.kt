@@ -247,7 +247,7 @@ private data class PublicationEvidence(
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot
 
-    private fun requireSnapshot(path: Path, work: ObservationWork) {
+    fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
             btrfsSnapshot != null && mountedBtrfsSnapshot(path, work) != btrfsSnapshot
         ) throw TraversalChanged("Snapshot identity or generation changed")
@@ -499,13 +499,16 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
     if (fileCount < 0 || pending.fileIndexIdentity != stagedIdentity(files.fileIndex)) {
         throw IOException("Pending observation file index changed")
     }
-    val start = if (Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
+    val resumable = pending.evidence.snapshotIdentity != null
+    pending.evidence.requireSnapshot(root, work)
+    val start = if (resumable && Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
         readPublicationFile(files.progress, PublicationProgress.serializer(), work)
             .takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
     } else null
     var cursor = start ?: PublicationProgress(pending.fileIndexIdentity, 0, 0)
     var persisted = start
     fun persist() {
+        if (!resumable) return
         replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
         persisted = cursor
     }
@@ -519,7 +522,9 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             channel.position(cursor.offset)
             DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
                 while (cursor.checkedFiles < fileCount) {
-                    work.entry(directory = false)
+                    // Mutable roots validate the complete candidate within the live
+                    // time limit. The discovery entry budget applies to new work.
+                    work.entry(directory = false, charge = resumable)
                     val length = input.readInt()
                     if (length !in 1..MAX_PUBLICATION_FILE_RECORD || size - cursor.offset < Int.SIZE_BYTES + length) {
                         throw IOException("Invalid pending observation file record")
@@ -540,7 +545,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         throw FileEvidenceChanged(file.path)
                     }
                     cursor = cursor.copy(offset = cursor.offset + Int.SIZE_BYTES + length, checkedFiles = cursor.checkedFiles + 1)
-                    if (cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
+                    if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
                 }
                 if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
             }
