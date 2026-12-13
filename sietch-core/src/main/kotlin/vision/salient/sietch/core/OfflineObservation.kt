@@ -1054,8 +1054,12 @@ private fun collectObservation(
     val directories = mutableMapOf<Path, EnumerationCheckpoint.TraversalDirectory>()
 
     fun visit(path: Path, attributes: BasicFileAttributes, directory: Boolean) {
+        val relative = root.relativize(path)
+        if (relative != Path.of(relative.toString())) {
+            throw IOException("Enrolled path cannot be represented in the catalog")
+        }
         if (enumeration == null) work.entry(directory)
-        else enumeration.visit(root.relativize(path).toString(), attributes) { charge -> work.entry(directory, charge) }
+        else enumeration.visit(relative.toString(), attributes) { charge -> work.entry(directory, charge) }
     }
 
     val visitor = object : SimpleFileVisitor<Path>() {

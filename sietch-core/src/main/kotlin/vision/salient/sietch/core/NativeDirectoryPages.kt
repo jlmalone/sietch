@@ -7,6 +7,7 @@ import com.sun.jna.NativeLibrary
 import java.io.IOException
 import java.nio.file.AccessDeniedException
 import java.nio.file.Path
+import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 import java.util.HexFormat
 
@@ -221,11 +222,17 @@ internal class NativeDirectoryPages private constructor(
                     ?: throw NativeCursorUnavailable("Unterminated native directory name")
             if (length >= record - nameOffset ||
                 buffer.getByte(position + nameOffset + length) != 0.toByte()
-            ) throw IOException("Invalid native directory name")
+            ) throw NativeCursorUnavailable("Invalid native directory name")
             if (buffer.getLong(position) != 0L) {
                 val bytes = buffer.getByteArray(position + nameOffset, length)
-                val name = bytes.decodeToString(throwOnInvalidSequence = true)
-                if (name.isEmpty() || '/' in name || '\u0000' in name) throw IOException("Invalid native directory name")
+                val name = try {
+                    bytes.decodeToString(throwOnInvalidSequence = true)
+                } catch (_: CharacterCodingException) {
+                    throw NativeCursorUnavailable("Native directory name cannot be represented as UTF-8")
+                }
+                if (name.isEmpty() || '/' in name || '\u0000' in name) {
+                    throw NativeCursorUnavailable("Invalid native directory name")
+                }
                 if (name != "." && name != "..") names.add(name)
                 digest.update(bytes)
                 digest.update(0.toByte())
