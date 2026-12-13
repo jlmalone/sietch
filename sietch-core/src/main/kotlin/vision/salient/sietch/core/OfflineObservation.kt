@@ -412,6 +412,7 @@ private class PublicationFiles(state: Path) {
 }
 
 private const val MAX_PUBLICATION_FILE_RECORD = 1024 * 1024
+private const val CATALOG_ASSEMBLY_CHECKPOINT_ROWS = 4096
 
 private fun assemblyFileKey(path: Path): String {
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -446,6 +447,7 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
             index.truncate(start.indexBytes).position(start.indexBytes)
             val output = Channels.newOutputStream(observation).buffered(64 * 1024)
             val records = DataOutputStream(Channels.newOutputStream(index).buffered(64 * 1024))
+            var persistedRows = start.rows
             fun persist() {
                 output.flush()
                 records.flush()
@@ -453,6 +455,7 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
                 index.force(true)
                 cursor = cursor.copy(observationBytes = observation.position(), indexBytes = index.position())
                 replaceObservation(files.assemblyCursor, Json.encodeToString(AssemblyCursor.serializer(), cursor))
+                persistedRows = cursor.rows
             }
             try {
                 while (cursor.rows < seed.fileCount) {
@@ -472,14 +475,15 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
                         records.write(bytes)
                         cursor = cursor.copy(rows = cursor.rows + 1, lastPath = file.relativePath)
                     }
+                    if (cursor.rows - persistedRows >= CATALOG_ASSEMBLY_CHECKPOINT_ROWS) persist()
                 }
             } catch (failure: ObservationBudgetReached) {
-                if (cursor.rows != start.rows) {
+                if (cursor.rows != persistedRows) {
                     try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
                 }
                 throw failure
             }
-            persist()
+            if (cursor.rows != persistedRows) persist()
             output.write(byteArrayOf(']'.code.toByte(), '}'.code.toByte()))
             output.flush()
             observation.force(true)
