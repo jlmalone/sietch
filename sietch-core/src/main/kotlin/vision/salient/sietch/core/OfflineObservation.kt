@@ -1486,12 +1486,41 @@ private fun walkListed(
     } else if (enumeration?.streamsNativeListing(relative) == true) {
         // A prior portable capture ran out of time. Stage children as the
         // iterator yields them instead of waiting for a complete name spool.
+        val saved = enumeration.portablePrefix(relative)
+        val replayEntries = saved?.entries ?: 0L
+        if (saved != null && (replayEntries <= 0 || saved.digest.size != 32)) throw DirectoryEvidenceChanged(relative)
+        val digest = SHA256Digest()
+        var entries = 0L
+        var savedEntries = replayEntries
+        fun digestPrefix(): ByteArray = ByteArray(digest.digestSize).also { SHA256Digest(digest).doFinal(it, 0) }
+        fun persistPrefix() {
+            enumeration.savePortablePrefix(relative, entries, digestPrefix())
+            savedEntries = entries
+        }
         try {
+            checkDirectory()
             Files.newDirectoryStream(path).use { stream ->
-                for (child in stream) walkChild(child, uncached = true)
+                for (child in stream) {
+                    work.check()
+                    val name = child.fileName.toString()
+                    if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+                    if (entries >= replayEntries) walkChild(child, uncached = true)
+                    val nameBytes = name.toByteArray(Charsets.UTF_8)
+                    digest.update(nameBytes, 0, nameBytes.size)
+                    digest.update(0.toByte())
+                    entries++
+                    if (entries == replayEntries && !digestPrefix().contentEquals(requireNotNull(saved).digest)) {
+                        throw DirectoryEvidenceChanged(relative)
+                    }
+                    if (entries - savedEntries >= 128) persistPrefix()
+                }
             }
+            if (entries < replayEntries) throw DirectoryEvidenceChanged(relative)
         } catch (failure: DirectoryIteratorException) {
             throw failure.cause ?: failure
+        } catch (failure: ObservationBudgetReached) {
+            if (entries > savedEntries) persistPrefix()
+            throw failure
         }
     } else {
         var buffered: ByteArrayOutputStream? = ByteArrayOutputStream()

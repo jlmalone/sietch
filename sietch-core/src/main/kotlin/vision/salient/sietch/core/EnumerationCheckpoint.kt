@@ -54,6 +54,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_streaming_listings (path TEXT PRIMARY KEY)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_output (
                     sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
@@ -187,7 +188,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         resetTraversal()
         // Invalidate the old epoch before deleting its rows. A budget stop
         // leaves only disposable rows, and the next cycle resumes clearing them.
-        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", workingTable)) {
+        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", "traversal_portable_prefixes", workingTable)) {
             clearRowsInBatches(table, check)
         }
         connection.prepareStatement("INSERT INTO traversal_epoch(id, base, started) VALUES (1, ?, ?)").use {
@@ -277,6 +278,29 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(1, path)
             pending += it.executeUpdate()
         }
+    }
+
+    data class PortablePrefix(val entries: Long, val digest: ByteArray)
+
+    fun portablePrefix(path: String): PortablePrefix? =
+        connection.prepareStatement("SELECT entries, digest FROM traversal_portable_prefixes WHERE path=?").use {
+            it.setString(1, path)
+            it.executeQuery().use { rows ->
+                if (rows.next()) PortablePrefix(rows.getLong(1), rows.getBytes(2)) else null
+            }
+        }
+
+    fun savePortablePrefix(path: String, entries: Long, digest: ByteArray) {
+        connection.prepareStatement("""
+            INSERT INTO traversal_portable_prefixes(path, entries, digest) VALUES (?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET entries=excluded.entries, digest=excluded.digest
+        """.trimIndent()).use {
+            it.setString(1, path)
+            it.setLong(2, entries)
+            it.setBytes(3, digest)
+            it.executeUpdate()
+        }
+        if (++pending >= 256) flush()
     }
 
     fun finishDirectory(path: String) {
@@ -449,7 +473,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private fun repairSubtree(path: String, check: () -> Unit) {
-        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", workingTable)) {
+        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", "traversal_portable_prefixes", workingTable)) {
             val staged = table == workingTable
             val column = if (staged) "sort_key" else "path"
             connection.prepareStatement("""
@@ -480,6 +504,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 rewind.setString(1, ancestor)
                 rewind.executeUpdate()
                 deleteListing(ancestor, "traversal_native_positions")
+                deleteListing(ancestor, "traversal_portable_prefixes")
                 if (ancestor.isEmpty()) break
                 ancestor = ancestor.substringBeforeLast('/', "")
             } while (true)
