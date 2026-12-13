@@ -38,6 +38,7 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.time.Instant
+import java.util.HexFormat
 import java.util.Timer
 import java.util.TimerTask
 import java.util.UUID
@@ -129,7 +130,7 @@ private class ObservationCheckpoint(private val path: Path) {
     fun partial(relativePath: String, fingerprint: String, size: Long): PartialFileHash? {
         return partials[relativePath]?.takeIf {
             it.format == PARTIAL_FORMAT &&
-                it.fingerprint == fingerprint && it.size == size && it.offset in 1 until size &&
+                it.fingerprint == fingerprint && it.size == size && it.offset in 1..size &&
                 it.digestState.size in 16..256 &&
                 // The versioned provider encodes the consumed byte count at offset 8.
                 ByteBuffer.wrap(it.digestState).getLong(8) == it.offset
@@ -870,7 +871,7 @@ private fun ChangeIndicators.ignoreMetadata() = "$fingerprint:$size"
 
 private fun ignoreEvidence(indicators: ChangeIndicators, bytes: ByteArray): String {
     val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
-    return indicators.ignoreMetadata() + IGNORE_DIGEST_SEPARATOR + java.util.HexFormat.of().formatHex(hash)
+    return indicators.ignoreMetadata() + IGNORE_DIGEST_SEPARATOR + HexFormat.of().formatHex(hash)
 }
 
 private fun readIgnoreRuleBytes(
@@ -2306,9 +2307,14 @@ private fun hashObservedFile(
         }
     }
     if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
+    if (persisted > 0 && offset > persisted) {
+        // Keep the final state until the observation reaches its own durable
+        // checkpoint. Recovery can finalize the digest without rereading the tail.
+        checkpoint.savePartial(relativePath, partialFingerprint, size, offset, digest)
+    }
     val hash = ByteArray(digest.digestSize)
     digest.doFinal(hash, 0)
-    return hash.joinToString("") { "%02x".format(it) }
+    return HexFormat.of().formatHex(hash)
 }
 
 private data class ChangeIndicators(val fingerprint: String, val size: Long, val device: Any?)
