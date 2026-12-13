@@ -2063,6 +2063,23 @@ private fun walkListed(
             ).apply { initCause(failure) }
         }
     }
+    fun streamFind(state: EnumerationCheckpoint, listingPath: Path, linuxFind: Boolean = false) {
+        visitStreamedListing(state, nativeNames = true) { accept ->
+            work.nativeListing {
+                withNativeListing(listingPath, work, linuxFind) { input ->
+                    visitListingRecords(input, work, offset = 0) { record, _ ->
+                        if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
+                            throw IOException("Directory entry escaped its parent")
+                        }
+                        // Replayed names already passed path validation.
+                        accept(record, 2) {
+                            checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
+                        }
+                    }
+                }
+            }
+        }
+    }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         cached.use {
@@ -2074,22 +2091,7 @@ private fun walkListed(
     } else if (pageBackend != null && enumeration != null && tryNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native && enumeration?.streamsNativeListing(relative) == true) {
-        visitStreamedListing(enumeration, nativeNames = true) { accept ->
-            work.nativeListing {
-                withNativeListing(path, work) { input ->
-                    visitListingRecords(input, work, offset = 0) { record, _ ->
-                        if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
-                            throw IOException("Directory entry escaped its parent")
-                        }
-                        // Replayed names have already passed path validation.
-                        // Match their original bytes before walking any new child.
-                        accept(record, 2) {
-                            checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
-                        }
-                    }
-                }
-            }
-        }
+        streamFind(enumeration, path)
     } else if (native) {
         var persisted = false
         readNativeListing(path, work, captureTimedOut = {
@@ -2126,14 +2128,26 @@ private fun walkListed(
             }
         }
     } else if (enumeration?.streamsNativeListing(relative) == true) {
-        // A prior portable capture ran out of time. Stage children as the
-        // iterator yields them instead of waiting for a complete name spool.
-        visitStreamedListing(enumeration, nativeNames = false) { accept ->
-            Files.newDirectoryStream(path).use { stream ->
-                for (child in stream) {
-                    val name = child.fileName.toString()
-                    if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
-                    accept(name.encodeToByteArray(), 0) { child }
+        val linuxDirectory = linuxFindDirectory(path)
+        if (linuxDirectory != null) {
+            if (linuxDirectory.fingerprint != identity ||
+                (mountScope != null && linuxDirectory.mountId.toString() != mountScope.substringAfterLast('/'))
+            ) throw DirectoryEvidenceChanged(relative)
+            try {
+                withLinuxCatalogDirectory(path, linuxDirectory) { directory ->
+                    streamFind(enumeration, directory, linuxFind = true)
+                }
+            } catch (failure: LinuxCatalogFileChanged) {
+                throw DirectoryEvidenceChanged(relative).apply { initCause(failure) }
+            }
+        } else {
+            visitStreamedListing(enumeration, nativeNames = false) { accept ->
+                Files.newDirectoryStream(path).use { stream ->
+                    for (child in stream) {
+                        val name = child.fileName.toString()
+                        if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+                        accept(name.encodeToByteArray(), 0) { child }
+                    }
                 }
             }
         }
@@ -2239,9 +2253,7 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         }
     }
     try {
-        val linuxDirectory = if (linuxDescriptorHashingAvailable() && Files.isExecutable(Path.of("/usr/bin/find"))) {
-            linuxScopedMetadata(path, directory = true)
-        } else null
+        val linuxDirectory = linuxFindDirectory(path)
         if (linuxDirectory != null) {
             if (linuxDirectory.fingerprint != request.fingerprint ||
                 (scope != null && linuxDirectory.mountId.toString() != scope.substringAfterLast('/'))
@@ -2308,11 +2320,9 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         if (blocks == 0L) return false
         // POSIX sh applies the file limit to find itself. The shell is replaced
         // by find, so the owned process remains the only writer to the spool.
-        val find = listOf("/usr/bin/find") + (if (linuxFind) emptyList() else listOf("-x")) +
-            listOf(".", "-mindepth", "1", "-maxdepth", "1", "-print0")
         val process = ProcessBuilder(
             "/bin/sh", "-c", "ulimit -f \"\$1\" && shift && exec \"\$@\"", "sietch-listing", blocks.toString(),
-            *find.toTypedArray(),
+            *findListingCommand(linuxFind).toTypedArray(),
         ).directory(directory.toFile()).redirectOutput(path.toFile())
             .redirectError(ProcessBuilder.Redirect.DISCARD).start()
         try {
@@ -2449,11 +2459,19 @@ private fun readNativeListing(
     }
 }
 
-private fun <T> withNativeListing(path: Path, work: ObservationWork, read: (InputStream) -> T): T {
+private fun linuxFindDirectory(path: Path): LinuxScopedMetadata? =
+    if (linuxDescriptorHashingAvailable() && Files.isExecutable(Path.of("/usr/bin/find"))) {
+        linuxScopedMetadata(path, directory = true)
+    } else null
+
+private fun findListingCommand(linuxFind: Boolean): List<String> =
+    listOf("/usr/bin/find") + (if (linuxFind) emptyList() else listOf("-x")) +
+        listOf(".", "-mindepth", "1", "-maxdepth", "1", "-print0")
+
+private fun <T> withNativeListing(path: Path, work: ObservationWork, linuxFind: Boolean = false, read: (InputStream) -> T): T {
     work.check()
-    val process = ProcessBuilder(
-        "/usr/bin/find", "-x", ".", "-mindepth", "1", "-maxdepth", "1", "-print0",
-    ).directory(path.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    val process = ProcessBuilder(findListingCommand(linuxFind))
+        .directory(path.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start()
     val timer = Timer(true)
     val timedOut = AtomicBoolean()
     try {
