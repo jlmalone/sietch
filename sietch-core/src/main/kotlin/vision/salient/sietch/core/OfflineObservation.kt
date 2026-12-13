@@ -1096,6 +1096,9 @@ private fun <T : Any> resumePublication(
         files.discard()
         return null
     }
+    // The receipt write can block on storage. Keep a staged candidate for
+    // revalidation if that write uses the remaining live validation window.
+    work.check()
     if (!candidate.first) Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
     return candidate.second
 }
