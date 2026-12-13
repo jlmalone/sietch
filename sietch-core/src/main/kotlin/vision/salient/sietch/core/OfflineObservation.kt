@@ -218,7 +218,8 @@ internal class TraversalChanged(message: String) : IOException(message)
 @Serializable
 private data class PublicationEvidence(
     val rootPath: String, val device: String, val rootFileKey: String,
-    val directories: List<PublicationDirectory>,
+    val directories: List<PublicationDirectory> = emptyList(),
+    val directoryEpoch: String? = null,
 ) {
     fun checkedRoot(resolveRoot: () -> Path): Path {
         val root = resolveRoot()
@@ -229,8 +230,15 @@ private data class PublicationEvidence(
         return root
     }
 
-    fun validate(resolveRoot: () -> Path, work: ObservationWork) {
+    fun validate(resolveRoot: () -> Path, work: ObservationWork, checkpoint: EnumerationCheckpoint? = null) {
         val root = checkedRoot(resolveRoot)
+        val pages = if (directoryEpoch == null) {
+            if (directories.none { it.path.isEmpty() }) throw TraversalChanged("Root directory evidence is missing")
+            directories.asSequence().chunked(512)
+        } else {
+            checkpoint?.directoryPages(directoryEpoch)
+                ?: throw TraversalChanged("Pending directory evidence is unavailable")
+        }
         fun validateDirectory(directory: PublicationDirectory) {
             work.check()
             val path = publicationPath(root, directory.path)
@@ -239,32 +247,39 @@ private data class PublicationEvidence(
                 throw TraversalChanged("Ignore rules changed during scan")
             }
         }
-        if (directories.size < 128) {
-            directories.forEach(::validateDirectory)
-        } else {
-            val workers = Executors.newFixedThreadPool(4) { task ->
+        val workers by lazy {
+            Executors.newFixedThreadPool(4) { task ->
                 Thread(task, "sietch-directory-validation").apply {
                     isDaemon = true
                     priority = Thread.MIN_PRIORITY
                 }
             }
-            try {
-                val tasks = (0 until 4).map { worker ->
-                    workers.submit {
-                        for (index in worker until directories.size step 4) validateDirectory(directories[index])
+        }
+        var workersStarted = false
+        try {
+            for (page in pages) {
+                work.check()
+                if (page.size < 128) {
+                    page.forEach(::validateDirectory)
+                } else {
+                    workersStarted = true
+                    val tasks = (0 until 4).map { worker ->
+                        workers.submit {
+                            for (index in worker until page.size step 4) validateDirectory(page[index])
+                        }
                     }
+                    for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
                 }
-                for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
-            } catch (_: TimeoutException) {
-                throw ObservationBudgetReached("Directory validation time budget exhausted")
-            } catch (failure: ExecutionException) {
-                throw (failure.cause ?: failure)
-            } catch (failure: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw IOException("Directory validation interrupted", failure)
-            } finally {
-                workers.shutdownNow()
             }
+        } catch (_: TimeoutException) {
+            throw ObservationBudgetReached("Directory validation time budget exhausted")
+        } catch (failure: ExecutionException) {
+            throw (failure.cause ?: failure)
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("Directory validation interrupted", failure)
+        } finally {
+            if (workersStarted) workers.shutdownNow()
         }
         checkedRoot(resolveRoot)
         work.check()
@@ -592,7 +607,7 @@ private fun <T : Any> observeRootResult(
                         freshTraversal = !result.resumedTraversal
                         when {
                             result.unchanged && freshTraversal -> {
-                                result.evidence.validate(resolveRoot, work)
+                                result.evidence.validate(resolveRoot, work, enumeration)
                                 val summary = requireNotNull(base)
                                 PublicationResult(summary, resultOf(summary) { requireNotNull(previous) })
                             }
@@ -604,6 +619,7 @@ private fun <T : Any> observeRootResult(
                                 PublicationResult(summary, resultOf(summary) { result.observation })
                             }
                             else -> {
+                                enumeration.flush()
                                 pendingFiles.discard()
                                 val seed = AssemblySeed(
                                     base?.revision, base?.observedAt, currentIdentity, result.observation.copy(files = emptyList()),
@@ -683,7 +699,7 @@ private fun <T : Any> resumePublication(
                 if (it.summary() != summary) throw IOException("Pending observation does not match its summary")
             }
         }
-        pending.evidence.validate(resolveRoot, work)
+        pending.evidence.validate(resolveRoot, work, enumeration)
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
         if (pending.stagedIdentity != stagedIdentity(files.observation) ||
             pending.fileIndexIdentity != stagedIdentity(files.fileIndex) ||
@@ -773,6 +789,7 @@ private fun collectObservation(
         override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
             if (exc != null) throw exc
             directoryRules.remove(dir)?.let(rules::pop)
+            if (enumeration != null) directories.remove(dir)
             return FileVisitResult.CONTINUE
         }
 
@@ -818,8 +835,11 @@ private fun collectObservation(
         )
     }
 
-    val completeDirectories = enumeration?.stagedDirectories(work::check) ?: directories.values.map { it.evidence }
-    val evidence = PublicationEvidence(root.toString(), device.toString(), rootAttributes.fileKey().toString(), completeDirectories)
+    val evidence = PublicationEvidence(
+        root.toString(), device.toString(), rootAttributes.fileKey().toString(),
+        directories = if (epoch == null) directories.values.map { it.evidence } else emptyList(),
+        directoryEpoch = epoch?.started,
+    )
 
     work.check()
     val orderedFiles = if (enumeration == null) files.sortedBy(ObservedFile::relativePath) else emptyList()

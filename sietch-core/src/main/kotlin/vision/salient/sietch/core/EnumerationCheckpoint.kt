@@ -235,18 +235,35 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         return stagedFileExists.executeQuery().use { it.next() }
     }
 
-    fun stagedDirectories(check: () -> Unit): List<PublicationDirectory> =
-        connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT path, fingerprint, ignore_fingerprint, complete FROM traversal_directories").use { rows ->
-                buildList {
-                    while (rows.next()) {
-                        check()
-                        if (!rows.getBoolean(4)) throw IOException("Directory traversal is incomplete")
-                        add(PublicationDirectory(rows.getString(1), rows.getString(2), rows.getString(3)))
+    fun directoryPages(epoch: String): Sequence<List<PublicationDirectory>> = sequence {
+        val matches = connection.prepareStatement("SELECT 1 FROM traversal_epoch WHERE id=1 AND started=?").use {
+            it.setString(1, epoch)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+        if (!matches) throw TraversalChanged("Directory evidence no longer matches the pending traversal")
+        var after: String? = null
+        while (true) {
+            val filter = if (after == null) "" else "WHERE path > ?"
+            val page = connection.prepareStatement("""
+                SELECT path, fingerprint, ignore_fingerprint, complete
+                FROM traversal_directories $filter ORDER BY path LIMIT 512
+            """.trimIndent()).use { statement ->
+                if (after != null) statement.setString(1, after)
+                statement.executeQuery().use { rows ->
+                    buildList {
+                        while (rows.next()) {
+                            if (!rows.getBoolean(4)) throw IOException("Directory traversal is incomplete")
+                            add(PublicationDirectory(rows.getString(1), rows.getString(2), rows.getString(3)))
+                        }
                     }
                 }
             }
+            if (after == null && page.firstOrNull()?.path != "") throw TraversalChanged("Root directory evidence is missing")
+            if (page.isEmpty()) break
+            yield(page)
+            after = page.last().path
         }
+    }
 
     fun stagedFileCount(): Int =
         connection.createStatement().use { statement ->
