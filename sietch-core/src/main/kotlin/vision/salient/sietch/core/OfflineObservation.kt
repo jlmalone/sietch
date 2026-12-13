@@ -1318,6 +1318,14 @@ private fun linuxMountScope(path: Path): String? {
     }
 }
 
+/** Resolve the mounted Btrfs snapshot and verify its enrolled UUID. */
+fun mountedLinuxBtrfsSnapshotIdentity(path: Path, expectedUuid: UUID): String? {
+    val scope = linuxMountScope(path) ?: return null
+    val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
+    val identity = mountedBtrfsSnapshot(path, scope, work) ?: return null
+    return identity.takeIf { it.substringBefore('/') == expectedUuid.toString().replace("-", "") }
+}
+
 private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: ObservationWork): String? {
     if (System.getProperty("os.name") != "Linux") return null
     work.check()

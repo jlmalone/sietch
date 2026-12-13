@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.ObservationDeferred
 import vision.salient.sietch.core.matchesMountedApfsSnapshot
+import vision.salient.sietch.core.mountedLinuxBtrfsSnapshotIdentity
 import vision.salient.sietch.core.observeRootSummary
 import vision.salient.sietch.core.mountedLinuxZfsSnapshotIdentity
 import java.nio.file.Files
@@ -35,6 +36,7 @@ private data class Enrollment(
     val mountPath: String? = null,
     val mountRoot: String = "/",
     val snapshotUuid: String? = null,
+    val btrfsSnapshotUuid: String? = null,
     val zfsSnapshot: String? = null,
     val zfsSnapshotGuid: String? = null,
 )
@@ -74,6 +76,12 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         }
         val zfsSource = enrollment.zfsSnapshot
         val zfsGuid = enrollment.zfsSnapshotGuid
+        val btrfsUuid = enrollment.btrfsSnapshotUuid?.let { uuid ->
+            require(linux && zfsSource == null && enrollment.mountPath != null && isCanonicalUuid(uuid)) {
+                "A Btrfs snapshot enrollment requires its UUID and mounted path on Linux"
+            }
+            UUID.fromString(uuid)
+        }
         val zfsMount = if (zfsSource == null) {
             require(zfsGuid == null) { "A ZFS snapshot GUID requires its snapshot name" }
             null
@@ -115,10 +123,16 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             identity
         } else null
         val initialRoot = zfsMount ?: resolveEnrolledRoot(mount, relative)
+        val btrfsIdentity = btrfsUuid?.let {
+            requireNotNull(mountedLinuxBtrfsSnapshotIdentity(initialRoot, it)) {
+                "Enrolled read-only Btrfs snapshot is unavailable or does not match its UUID"
+            }
+        }
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
         bindSnapshotEnrollment(state, enrollment.snapshotUuid)
+        bindSnapshotEnrollment(state, btrfsUuid?.toString(), "btrfs-snapshot-enrollment")
         bindSnapshotEnrollment(state, zfsGuid, "zfs-snapshot-enrollment")
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
@@ -138,6 +152,11 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                 "Enrolled volume changed during scan"
             }
             val root = resolveEnrolledRoot(mount, relative)
+            if (btrfsUuid != null) {
+                require(mountedLinuxBtrfsSnapshotIdentity(root, btrfsUuid) == btrfsIdentity) {
+                    "Enrolled Btrfs snapshot changed during scan"
+                }
+            }
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
             root
         }

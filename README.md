@@ -148,6 +148,10 @@ fallback. Directory identity and final validation still gate publication.
 Linux can checkpoint final validation on Btrfs snapshot roots mounted read-only
 without nested mounts. Before reusing earlier validation pages Sietch checks
 the snapshot UUID, tree ID and generation as well as the mount and boot identity.
+To pin a Btrfs snapshot, use a new `rootId` with its `btrfsSnapshotUuid`,
+an absolute `mountPath` and the normal Linux volume enrollment fields.
+Sietch checks the mounted snapshot before scanning and rejects replacement
+with a different UUID under the same root ID.
 [Btrfs subvolumes and snapshots](https://btrfs.readthedocs.io/en/latest/Subvolumes.html)
 
 For `sietch observe` on Linux, set `volumeUuid` and `partitionUuid` to the UUID
