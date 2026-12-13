@@ -22,6 +22,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW for each supported ABI.
     DARWIN_APFS("System", "__getdirentries64", 0x01100100),
     DARWIN_NTFS_READ_ONLY("System", "__getdirentries64", 0x01100100),
+    DARWIN_FAT_READ_ONLY("System", "__getdirentries64", 0x01100100),
     LINUX_EXT4_X64("c", "getdents64", 0x000B0000),
     LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000),
     LINUX_BTRFS_X64("c", "getdents64", 0x000B0000),
@@ -40,7 +41,13 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EXT2_ARM64("c", "getdents64", 0x0008C000);
 
     val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
-    val isDarwin: Boolean get() = this == DARWIN_APFS || this == DARWIN_NTFS_READ_ONLY
+    val readOnlyDarwinFilesystem: String?
+        get() = when (this) {
+            DARWIN_NTFS_READ_ONLY -> "ntfs"
+            DARWIN_FAT_READ_ONLY -> "msdos"
+            else -> null
+        }
+    val isDarwin: Boolean get() = this == DARWIN_APFS || readOnlyDarwinFilesystem != null
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val usesTerminalCursor: Boolean get() = isZfs || this == DARWIN_NTFS_READ_ONLY
@@ -50,6 +57,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
             when {
                 os.startsWith("Mac") && filesystem == "apfs" -> DARWIN_APFS
                 os.startsWith("Mac") && filesystem == "ntfs" -> DARWIN_NTFS_READ_ONLY
+                os.startsWith("Mac") && filesystem == "msdos" -> DARWIN_FAT_READ_ONLY
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT2_X64
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT2_ARM64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
@@ -137,8 +145,8 @@ internal fun darwinSnapshotMount(path: Path): DarwinSnapshotMount? {
     return darwinReadOnlyMount(path, "apfs", requiredFlags = 0x40000001)
 }
 
-internal fun darwinReadOnlyNtfsIdentity(path: Path): String? =
-    darwinReadOnlyMount(path, "ntfs", requiredFlags = 1)?.let {
+internal fun darwinReadOnlyMountIdentity(path: Path, filesystem: String): String? =
+    darwinReadOnlyMount(path, filesystem, requiredFlags = 1)?.let {
         "${it.filesystemId}/${it.source}/${it.mountPoint}"
     }
 

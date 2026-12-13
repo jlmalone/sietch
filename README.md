@@ -145,6 +145,12 @@ position. If the positions disagree, the next scan uses the streaming
 fallback. Directory identity and final validation still gate publication.
 [Apple NTFS directory implementation](https://raw.githubusercontent.com/apple-oss-distributions/ntfs/main/kext/ntfs_dir.c)
 
+On read-only macOS FAT mounts that report `msdos`, native paging can resume
+from the driver's directory position. Sietch checks the mount and preceding
+page before resuming. If the cursor cannot be confirmed, it uses the portable
+reader. Final validation of the live files must still complete in one cycle.
+[Apple FAT directory implementation](https://github.com/apple-oss-distributions/msdosfs/blob/main/msdosfs.kextproj/msdosfs.kmodproj/msdosfs_vnops.c)
+
 Linux can checkpoint final validation on Btrfs snapshot roots mounted read-only
 without nested mounts. Before reusing earlier validation pages Sietch checks
 the snapshot UUID, tree ID and generation as well as the mount and boot identity.
