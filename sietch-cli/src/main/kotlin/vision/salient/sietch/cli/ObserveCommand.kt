@@ -1,6 +1,7 @@
 package vision.salient.sietch.cli
 
 import com.github.ajalt.clikt.core.CliktCommand
+import com.github.ajalt.clikt.core.CliktError
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.options.default
 import com.github.ajalt.clikt.parameters.options.option
@@ -10,6 +11,8 @@ import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.observeRoot
 import java.nio.file.Files
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.UUID
@@ -32,6 +35,18 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
     private val maxHashBytes by option("--max-hash-bytes", help = "Maximum source bytes hashed").long().default(2_147_483_648L)
 
     override fun run() {
+        try {
+            runObservation()
+        } catch (failure: FileSystemException) {
+            if (failure !is AccessDeniedException &&
+                failure.reason !in setOf("Permission denied", "Operation not permitted")
+            ) throw failure
+            throw CliktError("Catalog scan requires access to its enrollment, state and volume.",
+                statusCode = 77)
+        }
+    }
+
+    private fun runObservation() {
         val file = Path.of(enrollmentFile).toAbsolutePath()
         val enrollment = Json.decodeFromString<Enrollment>(Files.readString(file))
         require(enrollment.format == 1)
