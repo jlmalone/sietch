@@ -1589,14 +1589,28 @@ private fun collectObservation(
         else enumeration.visit(relative.toString(), attributes) { charge -> work.entry(directory, charge) }
     }
 
+    fun sourceIndicators(path: Path, directory: Boolean = false): ChangeIndicators {
+        val scoped = mountScope?.let { scope ->
+            val metadata = if (work.requireVerityFiles && !directory) checkedVerityFile(path, device.toString(), scope)
+            else linuxScopedMetadata(path, directory, reportPathErrors = true)
+                ?: throw DirectoryEvidenceChanged(root.relativize(if (directory) path else path.parent).toString())
+            if (metadata.mountId.toString() != scope.substringAfterLast('/')) {
+                throw IOException("Nested mount prevents complete enumeration")
+            }
+            metadata
+        }
+        val indicators = scoped?.let { ChangeIndicators(it.fingerprint, it.size, it.device) }
+            ?: changeIndicators(path, directory)
+        if (indicators.device != device) throw IOException("Nested mount prevents complete enumeration")
+        return indicators
+    }
+
     val visitor = object : SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
             visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
             if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(dir)
-            val indicators = changeIndicators(dir, directory = true)
-            if (indicators.device != device || !matchesScopedMount(dir, mountScope))
-                throw IOException("Nested mount prevents complete enumeration")
+            val indicators = sourceIndicators(dir, directory = true)
 
             val ignoreFile = dir.resolve(".sietchignore")
             val relativeDirectory = root.relativize(dir).toString()
@@ -1632,14 +1646,7 @@ private fun collectObservation(
             ) return FileVisitResult.CONTINUE
 
             val path = relative.toString()
-            val expected = if (work.requireVerityFiles) {
-                checkedVerityFile(file, device.toString(), requireNotNull(mountScope)).let {
-                    ChangeIndicators(it.fingerprint, it.size, it.device)
-                }
-            } else changeIndicators(file)
-            if (expected.device != device || !work.requireVerityFiles && !matchesScopedMount(file, mountScope)) {
-                throw IOException("Nested mount prevents complete enumeration")
-            }
+            val expected = sourceIndicators(file)
             val (fingerprint, size) = expected
             val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
             val cached = previousFile?.takeIf { reusePublished && it.fingerprint == fingerprint && it.size == size }
