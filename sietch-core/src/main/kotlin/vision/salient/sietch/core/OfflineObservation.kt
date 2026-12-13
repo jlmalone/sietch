@@ -474,7 +474,7 @@ private data class PublicationEvidence(
                 }
             }
         }
-        var savedPage = false
+        var lastConfirmedPath = saved?.lastPath
         var activePageSize = 0
         var checkedDirectories = 0L
         fun saveProgress(path: String?, nextPageSize: Int) {
@@ -484,10 +484,10 @@ private data class PublicationEvidence(
             ))
         }
         fun deferValidation(failure: ObservationBudgetReached): Nothing {
-            if (!savedPage && activePageSize > 1) {
+            if (activePageSize > 1) {
                 try {
                     // Shrink the next attempt without claiming any additional checks.
-                    saveProgress(saved?.lastPath, activePageSize / 2)
+                    saveProgress(lastConfirmedPath, activePageSize / 2)
                 } catch (error: IOException) {
                     failure.addSuppressed(error)
                 }
@@ -531,7 +531,7 @@ private data class PublicationEvidence(
                         requireApfsAttachment(checkedRoot { root })
                     }
                     saveProgress(page.last().path, pageSize)
-                    savedPage = true
+                    lastConfirmedPath = page.last().path
                 }
                 checkedDirectories += page.size
                 activePageSize = 0
