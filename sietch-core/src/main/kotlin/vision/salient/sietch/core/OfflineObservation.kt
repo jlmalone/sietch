@@ -512,6 +512,27 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
         persisted = cursor
     }
+    fun validateFile(file: PublicationFile) {
+        work.check()
+        val path = publicationPath(root, file.path)
+        val indicators = try {
+            changeIndicators(path, regularOnly = true)
+        } catch (_: NoSuchFileException) {
+            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+        }
+        if (indicators.device.toString() != pending.evidence.device) {
+            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+        }
+        if (indicators.fingerprint != file.fingerprint || indicators.size != file.size) {
+            throw FileEvidenceChanged(file.path)
+        }
+    }
+    val workers = if (!resumable && fileCount >= 128) Executors.newFixedThreadPool(4) { task ->
+        Thread(task, "sietch-file-validation").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    } else null
     try {
         FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
             val size = channel.size()
@@ -522,39 +543,49 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             channel.position(cursor.offset)
             DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
                 while (cursor.checkedFiles < fileCount) {
-                    // Mutable roots validate the complete candidate within the live
-                    // time limit. The discovery entry budget applies to new work.
-                    work.entry(directory = false, charge = resumable)
-                    val length = input.readInt()
-                    if (length !in 1..MAX_PUBLICATION_FILE_RECORD || size - cursor.offset < Int.SIZE_BYTES + length) {
-                        throw IOException("Invalid pending observation file record")
+                    val count = if (workers == null) 1 else minOf(16, fileCount - cursor.checkedFiles)
+                    var offset = cursor.offset
+                    val batch = List(count) {
+                        work.entry(directory = false, charge = resumable)
+                        val length = input.readInt()
+                        if (length !in 1..MAX_PUBLICATION_FILE_RECORD || size - offset < Int.SIZE_BYTES + length) {
+                            throw IOException("Invalid pending observation file record")
+                        }
+                        val bytes = ByteArray(length)
+                        input.readFully(bytes)
+                        offset += Int.SIZE_BYTES + length
+                        Json.decodeFromString(PublicationFile.serializer(), bytes.decodeToString(throwOnInvalidSequence = true))
                     }
-                    val bytes = ByteArray(length)
-                    input.readFully(bytes)
-                    val file = Json.decodeFromString(PublicationFile.serializer(), bytes.decodeToString(throwOnInvalidSequence = true))
-                    val path = publicationPath(root, file.path)
-                    val indicators = try {
-                        changeIndicators(path, regularOnly = true)
-                    } catch (_: NoSuchFileException) {
-                        throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+                    if (workers == null) {
+                        validateFile(batch.single())
+                    } else {
+                        val tasks = (0 until minOf(4, count)).map { worker ->
+                            workers.submit {
+                                for (index in worker until count step 4) validateFile(batch[index])
+                            }
+                        }
+                        for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
                     }
-                    if (indicators.device.toString() != pending.evidence.device) {
-                        throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
-                    }
-                    if (indicators.fingerprint != file.fingerprint || indicators.size != file.size) {
-                        throw FileEvidenceChanged(file.path)
-                    }
-                    cursor = cursor.copy(offset = cursor.offset + Int.SIZE_BYTES + length, checkedFiles = cursor.checkedFiles + 1)
+                    cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
                     if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
                 }
                 if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
             }
         }
+    } catch (_: TimeoutException) {
+        throw ObservationBudgetReached("File validation time budget exhausted")
+    } catch (failure: ExecutionException) {
+        throw (failure.cause ?: failure)
+    } catch (failure: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw IOException("File validation interrupted", failure)
     } catch (failure: ObservationBudgetReached) {
         if (cursor != persisted) {
             try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
         }
         throw failure
+    } finally {
+        workers?.shutdownNow()
     }
     if (cursor != persisted) persist()
 }
