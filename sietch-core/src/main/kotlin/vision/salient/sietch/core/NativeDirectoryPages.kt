@@ -45,6 +45,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EXT2_ARM64("c", "getdents64", 0x0008C000),
     LINUX_TMPFS_X64("c", "getdents64", 0x000B0000),
     LINUX_TMPFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_HFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_HFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_HFSPLUS_X64("c", "getdents64", 0x000B0000),
     LINUX_HFSPLUS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_ISO9660_X64("c", "getdents64", 0x000B0000),
@@ -70,10 +72,12 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
+    val requiresExactDirectorySizeAtEnd: Boolean
+        get() = isSquashfs || this == LINUX_HFS_X64 || this == LINUX_HFS_ARM64
     val isNilfs2: Boolean get() = this == LINUX_NILFS2_X64 || this == LINUX_NILFS2_ARM64
     val requiresPageBoundaryProbe: Boolean get() = isNilfs2 || this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
     val requiresDirectorySizeAtEnd: Boolean
-        get() = isSquashfs || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
+        get() = requiresExactDirectorySizeAtEnd || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
     val hasDarwinDirectoryHint: Boolean get() = this == DARWIN_NTFS_READ_ONLY || this == DARWIN_HFS_READ_ONLY
     val usesTerminalCursor: Boolean get() = isZfs || hasDarwinDirectoryHint
 
@@ -88,6 +92,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT2_ARM64
                 os == "Linux" && filesystem == "tmpfs" && architecture in setOf("amd64", "x86_64") -> LINUX_TMPFS_X64
                 os == "Linux" && filesystem == "tmpfs" && architecture in setOf("aarch64", "arm64") -> LINUX_TMPFS_ARM64
+                os == "Linux" && filesystem == "hfs" && architecture in setOf("amd64", "x86_64") -> LINUX_HFS_X64
+                os == "Linux" && filesystem == "hfs" && architecture in setOf("aarch64", "arm64") -> LINUX_HFS_ARM64
                 os == "Linux" && filesystem == "hfsplus" && architecture in setOf("amd64", "x86_64") -> LINUX_HFSPLUS_X64
                 os == "Linux" && filesystem == "hfsplus" && architecture in setOf("aarch64", "arm64") -> LINUX_HFSPLUS_ARM64
                 os == "Linux" && filesystem == "iso9660" && architecture in setOf("amd64", "x86_64") -> LINUX_ISO9660_X64
@@ -425,11 +431,11 @@ internal class NativeDirectoryPages private constructor(
         }
         if (count == 0L) {
             if (backend.requiresDirectorySizeAtEnd) {
-                // Linux isofs and SquashFS can return zero after a read failure.
+                // Verify the driver-specific terminal cursor on the held descriptor.
                 val position = seek.invokeLong(arrayOf(descriptor, 0L, 1))
                 val directorySize = seek.invokeLong(arrayOf(descriptor, 0L, 2))
                 if (directorySize < 0 || position < directorySize || position < offset ||
-                    (backend.isSquashfs && position != directorySize)
+                    (backend.requiresExactDirectorySizeAtEnd && position != directorySize)
                 ) {
                     throw IOException("Native listing did not establish the directory end")
                 }

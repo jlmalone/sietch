@@ -186,6 +186,13 @@ alone does not establish its terminal position.
 [Linux UDF directory iterator](https://github.com/torvalds/linux/blob/master/fs/udf/dir.c)
 [Linux ROMFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/romfs/super.c)
 
+Read-only Linux HFS mounts with a unique mount ID support native listing
+checkpoints on x86-64 and arm64. The terminal cursor must equal the held
+directory's size, which the driver defines as the entry count plus the dot
+entries. Final validation still needs one complete cycle.
+[Linux HFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/hfs/dir.c)
+[Linux HFS directory inode](https://github.com/torvalds/linux/blob/master/fs/hfs/inode.c)
+
 Read-only Linux NILFS2 mounts with a unique mount ID can resume native
 directory paging on x86-64 and arm64. Sietch probes the previous kernel
 page and replays the read before accepting a page-aligned offset. Final
