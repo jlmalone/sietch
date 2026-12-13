@@ -452,7 +452,7 @@ private data class PublicationEvidence(
             }
         }
         var savedPage = false
-        var attemptingPage = false
+        var activePageSize = 0
         fun saveProgress(path: String?, nextPageSize: Int) {
             if (progress == null || epoch == null || snapshot == null) return
             replaceObservation(progress, Json.encodeToString(
@@ -460,10 +460,10 @@ private data class PublicationEvidence(
             ))
         }
         fun deferValidation(failure: ObservationBudgetReached): Nothing {
-            if (attemptingPage && !savedPage && pageSize > 1) {
+            if (!savedPage && activePageSize > 1) {
                 try {
                     // Shrink the next attempt without claiming any additional checks.
-                    saveProgress(saved?.lastPath, pageSize / 2)
+                    saveProgress(saved?.lastPath, activePageSize / 2)
                 } catch (error: IOException) {
                     failure.addSuppressed(error)
                 }
@@ -474,8 +474,8 @@ private data class PublicationEvidence(
         try {
             for (page in pages) {
                 work.check()
-                attemptingPage = true
-                if (page.size < minOf(128, maxOf(16, pageSize))) {
+                activePageSize = page.size
+                if (page.size < 4) {
                     page.forEach(::validateDirectory)
                 } else {
                     workersStarted = true
@@ -507,7 +507,7 @@ private data class PublicationEvidence(
                     saveProgress(page.last().path, pageSize)
                     savedPage = true
                 }
-                attemptingPage = false
+                activePageSize = 0
             }
         } catch (_: TimeoutException) {
             deferValidation(ObservationBudgetReached("Directory validation time budget exhausted"))
