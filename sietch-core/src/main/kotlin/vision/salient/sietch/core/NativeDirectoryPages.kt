@@ -24,11 +24,15 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_BTRFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_XFS_X64("c", "getdents64", 0x000B0000),
     LINUX_XFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_ZFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_ZFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_EXFAT_X64("c", "getdents64", 0x000B0000),
     LINUX_EXFAT_ARM64("c", "getdents64", 0x0008C000);
 
     val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
     val isDarwin: Boolean get() = this == DARWIN_APFS || this == DARWIN_NTFS_READ_ONLY
+    val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
+    val usesTerminalCursor: Boolean get() = isZfs || this == DARWIN_NTFS_READ_ONLY
 
     companion object {
         fun forFilesystem(os: String, filesystem: String, architecture: String): DirectoryPageBackend? =
@@ -41,6 +45,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "btrfs" && architecture in setOf("aarch64", "arm64") -> LINUX_BTRFS_ARM64
                 os == "Linux" && filesystem == "xfs" && architecture in setOf("amd64", "x86_64") -> LINUX_XFS_X64
                 os == "Linux" && filesystem == "xfs" && architecture in setOf("aarch64", "arm64") -> LINUX_XFS_ARM64
+                os == "Linux" && filesystem == "zfs" && architecture in setOf("amd64", "x86_64") -> LINUX_ZFS_X64
+                os == "Linux" && filesystem == "zfs" && architecture in setOf("aarch64", "arm64") -> LINUX_ZFS_ARM64
                 os == "Linux" && filesystem == "exfat" && architecture in setOf("amd64", "x86_64") -> LINUX_EXFAT_X64
                 os == "Linux" && filesystem == "exfat" && architecture in setOf("aarch64", "arm64") -> LINUX_EXFAT_ARM64
                 else -> null
@@ -197,10 +203,7 @@ internal class NativeDirectoryPages private constructor(
             throw NativeCursorUnavailable("Native directory returned no entries without confirming the end")
         }
         val confirmedNtfsEnd = backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && buffer.getInt(payloadLimit) and 1 != 0
-        val next = if (confirmedNtfsEnd) Long.MAX_VALUE else seek.invokeLong(arrayOf(descriptor, 0L, 1))
-        if (next < 0 || backend != DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && next <= offset) {
-            throw NativeCursorUnavailable("Native directory position did not advance")
-        }
+        val rawNext = if (confirmedNtfsEnd) Long.MAX_VALUE else seek.invokeLong(arrayOf(descriptor, 0L, 1))
         val names = mutableListOf<String>()
         val digest = MessageDigest.getInstance("SHA-256")
         var position = 0L
@@ -223,11 +226,19 @@ internal class NativeDirectoryPages private constructor(
                 digest.update(bytes)
                 digest.update(0.toByte())
             }
-            if (!darwin && position + record == count && buffer.getLong(position + 8) != next) {
+            if (!darwin && position + record == count && buffer.getLong(position + 8) != rawNext) {
                 throw NativeCursorUnavailable("Linux directory cookie does not match the page end")
             }
             position += record
         }
+        // OpenZFS serializes a hash and collision index into an opaque position.
+        // Its EOF value is accepted only after the final dirent agrees.
+        val next = if (backend.isZfs && rawNext == -1L) Long.MAX_VALUE else rawNext
+        if (next < 0 || when {
+                backend.isZfs -> next == 0L || next == offset || rawNext == Long.MAX_VALUE
+                backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY -> false
+                else -> next <= offset
+            }) throw NativeCursorUnavailable("Native directory position did not advance")
         return NativeDirectoryCursor(offset, next, HexFormat.of().formatHex(digest.digest())) to names
     }
 

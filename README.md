@@ -122,6 +122,9 @@ Sietch can also resume final validation on Linux when the enrolled root is the
 root of a dedicated read-only ZFS snapshot mount, the kernel supplies a unique
 mount ID, and no nested mounts are present. A reboot or remount invalidates
 saved progress. Sietch does not create, mount, or retain snapshots itself.
+On Linux x86-64 and arm64, those mounts also support native directory
+paging. Sietch treats ZFS cursor values as opaque and rechecks the preceding
+page before resuming.
 
 On read-only macOS NTFS mounts, native paging can use a logical directory
 position after checking that it returns the same page as the driver's tagged

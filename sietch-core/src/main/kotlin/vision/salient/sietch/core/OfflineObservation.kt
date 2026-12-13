@@ -941,6 +941,7 @@ private fun collectObservation(
     enumeration?.bindRoot(rootIdentity)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
+        (filesystem == "zfs" && zfsSnapshot == null) ||
         (os.startsWith("Mac") && filesystem == "ntfs" && store?.isReadOnly != true)
     ) null else {
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
@@ -1307,7 +1308,7 @@ private fun walkListed(
                 if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
                     throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
-                if (backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && cursor?.next == Long.MAX_VALUE) return true
+                if (backend.usesTerminalCursor && cursor?.next == Long.MAX_VALUE) return true
                 it.read(cursor?.next ?: 0L)
             } ?: return true
             for (name in page.second) walkChild(path.resolve(name), uncached = true)
