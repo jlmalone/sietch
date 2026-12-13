@@ -130,6 +130,13 @@ private class ObservationWork(private val limits: ObservationLimits?) {
         }
     }
 
+    fun nativeListingMillis(): Long {
+        check()
+        val budget = limits ?: return 20_000
+        val remaining = TimeUnit.SECONDS.toNanos(budget.seconds) - (System.nanoTime() - started)
+        return TimeUnit.NANOSECONDS.toMillis(remaining).coerceIn(1, 20_000)
+    }
+
     fun entry(directory: Boolean, charge: Boolean = true) {
         check()
         if (charge) {
@@ -316,18 +323,22 @@ private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>, work: Obser
         return
     }
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
+    val listingMillis = work.nativeListingMillis()
     val process = ProcessBuilder(
         "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
     ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
     val timer = Timer(true)
     timer.schedule(object : TimerTask() {
         override fun run() { process.destroyForcibly() }
-    }, 20_000)
+    }, listingMillis)
     val limit = 8 * 1024 * 1024
     val names = try {
         val bytes = process.inputStream.use { it.readNBytes(limit + 1) }
-        if (bytes.size > limit || !process.waitFor(2, TimeUnit.SECONDS) || process.exitValue() != 0)
+        if (bytes.size > limit || !process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
+            process.exitValue() != 0
+        )
             throw IOException("Native directory enumeration did not complete")
+        work.check()
         bytes.decodeToString(throwOnInvalidSequence = true)
     } finally {
         timer.cancel()
