@@ -279,8 +279,12 @@ private fun collectObservation(
     val directories = mutableMapOf<Path, String>()
     val ignoreObservations = mutableMapOf<Path, Pair<String, Long>?>()
 
-    fun ignoreIndicators(path: Path): Pair<String, Long>? =
-        if (Files.notExists(path, NOFOLLOW_LINKS)) null else changeIndicators(path)
+    fun ignoreIndicators(path: Path): Pair<String, Long>? {
+        if (Files.notExists(path, NOFOLLOW_LINKS)) return null
+        val indicators = changeIndicators(path, regularOnly = true)
+        if (indicators.second > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
+        return indicators
+    }
 
     fun visit(path: Path, attributes: BasicFileAttributes, directory: Boolean) {
         if (enumeration == null) work.entry(directory)
@@ -299,8 +303,14 @@ private fun collectObservation(
             val before = ignoreIndicators(ignoreFile)
             ignoreObservations[ignoreFile] = before
             if (before != null) {
-                val parsed = SietchIgnore.parse(Files.newInputStream(ignoreFile, NOFOLLOW_LINKS)
-                    .bufferedReader().use { it.readLines() })
+                val bytes = Files.newInputStream(ignoreFile, NOFOLLOW_LINKS).use {
+                    it.readNBytes(MAX_IGNORE_FILE_BYTES + 1)
+                }
+                work.check()
+                if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.second) {
+                    throw IOException("Ignore rules changed during scan or exceeded the read limit")
+                }
+                val parsed = SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() })
                 if (before != ignoreIndicators(ignoreFile)) throw IOException("Ignore rules changed during scan")
                 directoryRules[dir] = parsed
                 rules.push(parsed)
@@ -377,6 +387,7 @@ private fun collectObservation(
     return CollectedObservation(observation, validatePublication)
 }
 
+private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
 
 private fun walkListed(
@@ -585,9 +596,9 @@ private fun hashObservedFile(
 }
 
 /** Reuse requires matching device, inode, ctime, mtime and size at the same relative name. */
-private fun changeIndicators(path: Path): Pair<String, Long> {
+private fun changeIndicators(path: Path, regularOnly: Boolean = false): Pair<String, Long> {
     val attrs = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile,isDirectory", NOFOLLOW_LINKS)
-    if (attrs["isRegularFile"] != true && attrs["isDirectory"] != true)
+    if (attrs["isRegularFile"] != true && (regularOnly || attrs["isDirectory"] != true))
         throw IOException("Unsupported file type")
     val ctime = attrs["ctime"] as FileTime
     val mtime = attrs["lastModifiedTime"] as FileTime
