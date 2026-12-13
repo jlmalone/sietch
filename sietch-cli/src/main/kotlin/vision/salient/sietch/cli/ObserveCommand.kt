@@ -46,6 +46,7 @@ private data class Enrollment(
     val btrfsSnapshotSourceUuid: String? = null,
     val zfsSnapshot: String? = null,
     val zfsSnapshotGuid: String? = null,
+    val zfsDatasetGuid: String? = null,
 )
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
@@ -83,6 +84,10 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         }
         val zfsSource = enrollment.zfsSnapshot
         val zfsGuid = enrollment.zfsSnapshotGuid
+        val zfsDatasetGuid = enrollment.zfsDatasetGuid
+        require(zfsDatasetGuid == null || zfsSource != null && isZfsNumber(zfsDatasetGuid)) {
+            "A ZFS snapshot series requires the decimal source dataset GUID"
+        }
         val btrfsUuid = enrollment.btrfsSnapshotUuid?.let { uuid ->
             require(linux && zfsSource == null && enrollment.mountPath != null && isCanonicalUuid(uuid)) {
                 "A Btrfs snapshot enrollment requires its UUID and mounted path on Linux"
@@ -137,6 +142,15 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             }
             identity
         } else null
+        val zfsHead = zfsDatasetGuid?.let {
+            val source = requireNotNull(zfsSource)
+            require(readZfsProperty(source.substringBefore('@'), "guid") == it) {
+                "The mounted ZFS snapshot is not from the enrolled dataset"
+            }
+            val transaction = readZfsProperty(source, "createtxg")?.toULongOrNull()?.takeIf { value -> value > 0uL }
+                ?: error("ZFS snapshot creation transaction is unavailable")
+            SnapshotSeriesHead(requireNotNull(zfsGuid), transaction)
+        }
         val initialRoot = zfsMount ?: resolveEnrolledRoot(mount, enrolledRelative)
         val btrfsIdentity = btrfsUuid?.let {
             requireNotNull(mountedLinuxBtrfsSnapshotIdentity(initialRoot, it)) {
@@ -154,8 +168,10 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         bindSnapshotEnrollment(state, enrollment.snapshotUuid)
         bindSnapshotEnrollment(state, btrfsUuid?.toString(), "btrfs-snapshot-enrollment")
         bindSnapshotEnrollment(state, btrfsSourceUuid?.toString(), "btrfs-series-enrollment")
-        bindSnapshotEnrollment(state, zfsGuid, "zfs-snapshot-enrollment")
-        seriesSnapshot?.let { selectBtrfsSeriesSnapshot(state, it) }
+        bindSnapshotEnrollment(state, zfsGuid.takeIf { zfsDatasetGuid == null }, "zfs-snapshot-enrollment")
+        bindSnapshotEnrollment(state, zfsDatasetGuid, "zfs-series-enrollment")
+        seriesSnapshot?.let { selectSnapshotSeriesHead(state, "btrfs-series", it.selection) }
+        zfsHead?.let { selectSnapshotSeriesHead(state, "zfs-series", it) }
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
             ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
@@ -165,6 +181,13 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             },
         ) {
             if (zfsIdentity != null) {
+                if (zfsHead != null) {
+                    val source = requireNotNull(zfsSource)
+                    require(readZfsProperty(source.substringBefore('@'), "guid") == zfsDatasetGuid &&
+                        readZfsSnapshotGuid(source) == zfsHead.id &&
+                        readSnapshotSeriesHead(state, "zfs-series") == zfsHead
+                    ) { "The selected ZFS snapshot changed during the scan" }
+                }
                 require(mountedLinuxZfsSnapshotIdentity(mount, requireNotNull(zfsSource)) == zfsIdentity) {
                     "Enrolled ZFS snapshot changed during scan"
                 }
@@ -181,7 +204,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             }
             if (btrfsSourceUuid != null) {
                 require(mountedLinuxBtrfsSeriesSnapshot(root, btrfsSourceUuid) == seriesSnapshot &&
-                    readBtrfsSeriesHead(state) == requireNotNull(seriesSnapshot).selection
+                    readSnapshotSeriesHead(state, "btrfs-series") == requireNotNull(seriesSnapshot).selection
                 ) { "The selected Btrfs snapshot changed during the scan" }
             }
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
@@ -193,32 +216,34 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
 
 private data class LinuxMount(val id: Long, val target: Path, val deviceNumber: String)
 
-private data class BtrfsSeriesHead(val uuid: String, val transaction: ULong)
-private val BtrfsSeriesSnapshot.selection get() = BtrfsSeriesHead(uuid, creationTransaction)
+private data class SnapshotSeriesHead(val id: String, val transaction: ULong)
+private val BtrfsSeriesSnapshot.selection get() = SnapshotSeriesHead(uuid, creationTransaction)
 
-private fun readBtrfsSeriesHead(state: Path): BtrfsSeriesHead? {
-    val head = state.resolve("btrfs-series-head")
+private fun readSnapshotSeriesHead(state: Path, series: String): SnapshotSeriesHead? {
+    val head = state.resolve("$series-head")
     if (Files.notExists(head, NOFOLLOW_LINKS)) return null
     val value = Files.newInputStream(head, NOFOLLOW_LINKS).use { it.readNBytes(64).decodeToString() }
     val fields = value.split(' ')
-    require(fields.size == 2 && fields[0].matches(Regex("[a-f0-9]{32}"))) { "Invalid Btrfs series head" }
-    return BtrfsSeriesHead(fields[0], fields[1].toULong())
+    require(fields.size == 2 && (fields[0].matches(Regex("[a-f0-9]{32}")) || isZfsNumber(fields[0]))) {
+        "Invalid snapshot series head"
+    }
+    return SnapshotSeriesHead(fields[0], fields[1].toULong())
 }
 
-private fun selectBtrfsSeriesSnapshot(state: Path, snapshot: BtrfsSeriesSnapshot) {
-    FileChannel.open(state.resolve("btrfs-series.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
-        val lock = channel.tryLock() ?: error("A Btrfs snapshot selection is in progress")
+private fun selectSnapshotSeriesHead(state: Path, series: String, selected: SnapshotSeriesHead) {
+    FileChannel.open(state.resolve("$series.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
+        val lock = channel.tryLock() ?: error("A snapshot selection is in progress")
         lock.use {
-            val current = readBtrfsSeriesHead(state)
-            if (current == snapshot.selection) return
-            require(current == null || snapshot.creationTransaction > current.transaction) {
-                "Select a newer Btrfs snapshot from the enrolled source subvolume"
+            val current = readSnapshotSeriesHead(state, series)
+            if (current == selected) return
+            require(current == null || selected.transaction > current.transaction) {
+                "Select a newer snapshot from the enrolled source"
             }
-            val temporary = Files.createTempFile(state, "btrfs-series-", ".tmp")
+            val temporary = Files.createTempFile(state, "$series-", ".tmp")
             try {
-                Files.writeString(temporary, "${snapshot.uuid} ${snapshot.creationTransaction}")
+                Files.writeString(temporary, "${selected.id} ${selected.transaction}")
                 FileChannel.open(temporary, WRITE).use { it.force(true) }
-                Files.move(temporary, state.resolve("btrfs-series-head"), ATOMIC_MOVE, REPLACE_EXISTING)
+                Files.move(temporary, state.resolve("$series-head"), ATOMIC_MOVE, REPLACE_EXISTING)
             } finally {
                 Files.deleteIfExists(temporary)
             }
@@ -252,10 +277,15 @@ private fun bindSnapshotEnrollment(state: Path, snapshotId: String?, filename: S
     ) { "The saved catalog root belongs to a different enrollment" }
 }
 
-private fun readZfsSnapshotGuid(source: String): String? {
+private fun isZfsNumber(value: String): Boolean =
+    value.toULongOrNull()?.takeIf { it > 0uL }?.toString() == value
+
+private fun readZfsSnapshotGuid(source: String): String? = readZfsProperty(source, "guid")
+
+private fun readZfsProperty(source: String, property: String): String? {
     val executable = listOf("/usr/sbin/zfs", "/sbin/zfs").map { Path.of(it) }.firstOrNull(Files::isExecutable)
         ?: error("The OpenZFS CLI is required for snapshot enrollment")
-    val process = ProcessBuilder(executable.toString(), "get", "-Hp", "-o", "value", "guid", source)
+    val process = ProcessBuilder(executable.toString(), "get", "-Hp", "-o", "value", property, source)
         .redirectError(ProcessBuilder.Redirect.DISCARD).start()
     return try {
         if (!process.waitFor(5, TimeUnit.SECONDS) || process.exitValue() != 0) null

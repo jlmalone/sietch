@@ -139,6 +139,12 @@ Omit the disk UUID fields for this enrollment. The CLI checks the GUID
 against OpenZFS and stores it with the catalog so a same-name replacement
 cannot take over the existing root ID.
 
+For successive snapshots of one ZFS dataset, enroll a new `rootId` with
+`zfsDatasetGuid` as a decimal string alongside the selected snapshot name
+and GUID. The selection accepts a retry or a newer creation transaction
+from that dataset. Keep the selected snapshot mounted until its scan
+finishes. The previous catalog stays active until validation completes.
+
 On read-only macOS NTFS mounts, native paging can use a logical directory
 position after checking that it returns the same page as the driver's tagged
 position. If the positions disagree, the next scan uses the streaming
