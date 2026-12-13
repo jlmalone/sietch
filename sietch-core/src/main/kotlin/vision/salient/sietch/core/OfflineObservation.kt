@@ -1392,6 +1392,12 @@ fun mountedLinuxZfsSnapshotIdentity(path: Path, source: String): String? {
     return identity?.takeIf { it == "visible-v1/$scope/$source" }
 }
 
+/** Verify an explicitly enrolled APFS snapshot on its existing mount. */
+fun matchesMountedApfsSnapshot(path: Path, expectedUuid: String): Boolean {
+    val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
+    return mountedApfsSnapshot(path, work)?.substringBefore('/')?.equals(expectedUuid, ignoreCase = true) == true
+}
+
 private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     if (!System.getProperty("os.name").startsWith("Mac")) return null
     work.check()

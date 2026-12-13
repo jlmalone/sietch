@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.ObservationDeferred
+import vision.salient.sietch.core.matchesMountedApfsSnapshot
 import vision.salient.sietch.core.observeRootSummary
 import vision.salient.sietch.core.mountedLinuxZfsSnapshotIdentity
 import java.nio.file.Files
@@ -251,7 +252,8 @@ private fun matchesEnrollment(mount: Path, enrollment: Enrollment): Boolean {
         info["Volume UUID"].equals(enrollment.volumeUuid, ignoreCase = true) &&
         info["Disk / Partition UUID"].equals(enrollment.partitionUuid, ignoreCase = true) &&
         (enrollment.snapshotUuid == null || info["Volume Read-Only"] == "Yes" &&
-            info["APFS Snapshot UUID"].equals(enrollment.snapshotUuid, ignoreCase = true))
+            (info["APFS Snapshot UUID"]?.equals(enrollment.snapshotUuid, ignoreCase = true)
+                ?: matchesMountedApfsSnapshot(mount, enrollment.snapshotUuid)))
 }
 
 private fun findEnrolledMount(enrollment: Enrollment): Path {
