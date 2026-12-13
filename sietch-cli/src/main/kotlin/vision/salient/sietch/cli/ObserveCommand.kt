@@ -378,8 +378,12 @@ private val mountEscape = Regex("""\\(040|011|012|134)""")
 private fun decodeMountField(value: String): String =
     mountEscape.replace(value) { it.groupValues[1].toInt(8).toChar().toString() }
 
-private fun matchesEnrollment(mount: Path, enrollment: Enrollment): Boolean {
-    val info = volumeInfo(mount)
+private fun matchesEnrollment(
+    mount: Path,
+    enrollment: Enrollment,
+    deadline: Long = volumeLookupDeadline(),
+): Boolean {
+    val info = volumeInfo(mount, deadline)
     return info["Mount Point"] == mount.toString() &&
         info["Volume UUID"].equals(enrollment.volumeUuid, ignoreCase = true) &&
         info["Disk / Partition UUID"].equals(enrollment.partitionUuid, ignoreCase = true) &&
@@ -403,13 +407,19 @@ private fun findEnrolledMount(enrollment: Enrollment): Path {
         }
         return path
     }
-    val candidates = Files.list(Path.of("/Volumes")).use { mounts ->
-        mounts.filter { Files.isDirectory(it, NOFOLLOW_LINKS) }
-            .filter { matchesEnrollment(it, enrollment) }
-            .toList()
+    val deadline = volumeLookupDeadline()
+    var candidate: Path? = null
+    Files.newDirectoryStream(Path.of("/Volumes")).use { mounts ->
+        for (mount in mounts) {
+            remainingVolumeLookupNanos(deadline)
+            if (Files.isDirectory(mount, NOFOLLOW_LINKS) && matchesEnrollment(mount, enrollment, deadline)) {
+                require(candidate == null) { "Enrolled volume is ambiguous" }
+                candidate = mount
+            }
+        }
     }
-    require(candidates.size == 1) { "Enrolled volume is unavailable or ambiguous" }
-    return candidates.single()
+    remainingVolumeLookupNanos(deadline)
+    return requireNotNull(candidate) { "Enrolled volume is unavailable" }
 }
 
 private fun resolveEnrolledRoot(mount: Path, relative: Path): Path {
@@ -420,13 +430,25 @@ private fun resolveEnrolledRoot(mount: Path, relative: Path): Path {
     return root
 }
 
-private fun volumeInfo(path: Path): Map<String, String> {
+private fun volumeLookupDeadline(): Long = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+
+private fun remainingVolumeLookupNanos(deadline: Long): Long {
+    val remaining = deadline - System.nanoTime()
+    check(remaining > 0) { "Volume lookup timed out" }
+    return remaining
+}
+
+private fun volumeInfo(path: Path, deadline: Long): Map<String, String> {
+    remainingVolumeLookupNanos(deadline)
     val process = ProcessBuilder("/usr/sbin/diskutil", "info", path.toString())
         .redirectError(ProcessBuilder.Redirect.DISCARD)
         .apply { environment()["LC_ALL"] = "C" }
         .start()
     try {
-        check(process.waitFor(5, TimeUnit.SECONDS)) { "Volume lookup timed out" }
+        check(process.waitFor(remainingVolumeLookupNanos(deadline), TimeUnit.NANOSECONDS)) {
+            "Volume lookup timed out"
+        }
+        remainingVolumeLookupNanos(deadline)
         if (process.exitValue() != 0) return emptyMap()
         return process.inputStream.bufferedReader().useLines { lines ->
             lines.mapNotNull { line ->
