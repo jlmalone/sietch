@@ -1169,6 +1169,13 @@ private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork)
     return source?.let { "visible-v1/$scope/$it" }
 }
 
+/** Identify the particular mounted instance of an enrolled ZFS snapshot without mounting it. */
+fun mountedLinuxZfsSnapshotIdentity(path: Path, source: String): String? {
+    val scope = linuxMountScope(path) ?: return null
+    val identity = mountedZfsSnapshot(path, scope, ObservationWork(null, path))
+    return identity?.takeIf { it == "visible-v1/$scope/$source" }
+}
+
 private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     if (!System.getProperty("os.name").startsWith("Mac")) return null
     work.check()

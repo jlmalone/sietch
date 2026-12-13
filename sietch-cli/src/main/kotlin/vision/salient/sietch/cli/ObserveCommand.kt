@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.ObservationDeferred
 import vision.salient.sietch.core.observeRootSummary
+import vision.salient.sietch.core.mountedLinuxZfsSnapshotIdentity
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
@@ -27,12 +28,14 @@ private data class Enrollment(
     val format: Int,
     val originId: String,
     val rootId: String,
-    val volumeUuid: String,
-    val partitionUuid: String,
+    val volumeUuid: String = "",
+    val partitionUuid: String = "",
     val relativeRoot: String,
     val mountPath: String? = null,
     val mountRoot: String = "/",
     val snapshotUuid: String? = null,
+    val zfsSnapshot: String? = null,
+    val zfsSnapshotGuid: String? = null,
 )
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
@@ -68,27 +71,54 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                 "An APFS snapshot enrollment requires its UUID and mounted path on macOS"
             }
         }
-        if (linux) {
+        val zfsSource = enrollment.zfsSnapshot
+        val zfsGuid = enrollment.zfsSnapshotGuid
+        val zfsMount = if (zfsSource == null) {
+            require(zfsGuid == null) { "A ZFS snapshot GUID requires its snapshot name" }
+            null
+        } else {
+            require(linux && enrollment.snapshotUuid == null && enrollment.relativeRoot == "." &&
+                enrollment.mountRoot == "/" && enrollment.volumeUuid.isEmpty() && enrollment.partitionUuid.isEmpty() &&
+                zfsSource.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.:/%-]*@[A-Za-z0-9_.:%-]+")) &&
+                zfsGuid?.toULongOrNull()?.takeIf { it != 0uL }?.toString() == zfsGuid && zfsGuid != null
+            ) { "A Linux ZFS enrollment requires a snapshot name, GUID and the full mounted root" }
+            val target = enrollment.mountPath?.let { Path.of(it) } ?: error("Missing ZFS snapshot mount path")
+            require(target.isAbsolute && target == target.normalize() && target == target.toRealPath()) {
+                "The ZFS snapshot mount path must be absolute and canonical"
+            }
+            target
+        }
+        if (linux && zfsMount == null) {
             require(enrollment.volumeUuid.matches(Regex("[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{16}")) ||
                 isCanonicalUuid(enrollment.volumeUuid)
             ) { "Invalid Linux filesystem identifier" }
             require(enrollment.partitionUuid.matches(Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{2}")) ||
                 isCanonicalUuid(enrollment.partitionUuid)
             ) { "Invalid Linux partition identifier" }
-        } else {
+        } else if (!linux) {
             UUID.fromString(enrollment.volumeUuid)
             UUID.fromString(enrollment.partitionUuid)
         }
         val relative = Path.of(enrollment.relativeRoot)
-        require(!relative.isAbsolute && relative.toString().isNotEmpty() && relative.none { it.toString() in listOf(".", "..") })
+        require(zfsMount != null || !relative.isAbsolute && relative.toString().isNotEmpty() &&
+            relative.none { it.toString() in listOf(".", "..") })
         val state = file.parent.toRealPath().resolve(enrollment.rootId)
-        val mounted = if (linux) linuxMount(enrollment) else null
-        val mount = mounted?.target ?: findEnrolledMount(enrollment)
-        val initialRoot = resolveEnrolledRoot(mount, relative)
+        val mounted = if (linux && zfsMount == null) linuxMount(enrollment) else null
+        val mount = zfsMount ?: mounted?.target ?: findEnrolledMount(enrollment)
+        val zfsIdentity = if (zfsMount != null) {
+            val source = requireNotNull(zfsSource)
+            val identity = requireNotNull(mountedLinuxZfsSnapshotIdentity(mount, source)) { "Enrolled ZFS snapshot is unavailable" }
+            require(readZfsSnapshotGuid(source) == zfsGuid && mountedLinuxZfsSnapshotIdentity(mount, source) == identity) {
+                "Enrolled ZFS snapshot identity does not match"
+            }
+            identity
+        } else null
+        val initialRoot = zfsMount ?: resolveEnrolledRoot(mount, relative)
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
         bindSnapshotEnrollment(state, enrollment.snapshotUuid)
+        bindSnapshotEnrollment(state, zfsGuid, "zfs-snapshot-enrollment")
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
             ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
@@ -97,6 +127,12 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                     "bytesHashed=${metrics.bytesHashed} elapsedMs=${metrics.elapsedMillis}", err = true)
             },
         ) {
+            if (zfsIdentity != null) {
+                require(mountedLinuxZfsSnapshotIdentity(mount, requireNotNull(zfsSource)) == zfsIdentity) {
+                    "Enrolled ZFS snapshot changed during scan"
+                }
+                return@observeRootSummary mount
+            }
             require(if (mounted == null) matchesEnrollment(mount, enrollment) else linuxMount(enrollment) == mounted) {
                 "Enrolled volume changed during scan"
             }
@@ -113,10 +149,10 @@ private data class LinuxMount(val id: Long, val target: Path, val deviceNumber: 
 private fun isCanonicalUuid(value: String): Boolean =
     runCatching { UUID.fromString(value).toString().equals(value, ignoreCase = true) }.getOrDefault(false)
 
-private fun bindSnapshotEnrollment(state: Path, snapshotUuid: String?) {
-    val binding = state.resolve("apfs-snapshot-enrollment")
+private fun bindSnapshotEnrollment(state: Path, snapshotId: String?, filename: String = "apfs-snapshot-enrollment") {
+    val binding = state.resolve(filename)
     if (Files.notExists(binding, NOFOLLOW_LINKS)) {
-        if (snapshotUuid == null) return
+        if (snapshotId == null) return
         if (!Files.notExists(state, NOFOLLOW_LINKS)) {
             require(Files.isDirectory(state, NOFOLLOW_LINKS) && Files.list(state).use { !it.findAny().isPresent }) {
                 "Use a new root ID when enrolling a snapshot"
@@ -124,16 +160,29 @@ private fun bindSnapshotEnrollment(state: Path, snapshotUuid: String?) {
         }
         Files.createDirectories(state)
         try {
-            Files.writeString(binding, UUID.fromString(snapshotUuid).toString(), CREATE_NEW, WRITE)
+            Files.writeString(binding, snapshotId.lowercase(), CREATE_NEW, WRITE)
         } catch (_: FileAlreadyExistsException) {
             // A concurrent scan reached the same enrollment. Verify its binding below.
         }
     }
-    require(snapshotUuid != null && Files.isRegularFile(binding, NOFOLLOW_LINKS) &&
-        Files.size(binding) == 36L &&
+    require(snapshotId != null && Files.isRegularFile(binding, NOFOLLOW_LINKS) &&
+        Files.size(binding) == snapshotId.length.toLong() &&
         Files.newInputStream(binding, NOFOLLOW_LINKS).use { it.readNBytes(37).decodeToString() }
-            .equals(snapshotUuid, ignoreCase = true)
+            .equals(snapshotId, ignoreCase = true)
     ) { "The saved catalog root belongs to a different enrollment" }
+}
+
+private fun readZfsSnapshotGuid(source: String): String? {
+    val executable = listOf("/usr/sbin/zfs", "/sbin/zfs").map { Path.of(it) }.firstOrNull(Files::isExecutable)
+        ?: error("The OpenZFS CLI is required for snapshot enrollment")
+    val process = ProcessBuilder(executable.toString(), "get", "-Hp", "-o", "value", "guid", source)
+        .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    return try {
+        if (!process.waitFor(5, TimeUnit.SECONDS) || process.exitValue() != 0) null
+        else process.inputStream.use { it.readNBytes(24).decodeToString().trim().takeIf { value -> value.length <= 20 } }
+    } finally {
+        if (process.isAlive) process.destroyForcibly()
+    }
 }
 
 private fun linuxMount(enrollment: Enrollment): LinuxMount {

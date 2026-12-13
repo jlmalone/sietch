@@ -126,6 +126,13 @@ On Linux x86-64 and arm64, those mounts also support native directory
 paging. Sietch treats ZFS cursor values as opaque and rechecks the preceding
 page before resuming.
 
+For `sietch observe`, use a new `rootId` with `relativeRoot` set to `.`, an
+absolute `mountPath`, `zfsSnapshot` set to the full `pool/dataset@snapshot`
+name, and `zfsSnapshotGuid` set to the decimal GUID as a JSON string.
+Omit the disk UUID fields for this enrollment. The CLI checks the GUID
+against OpenZFS and stores it with the catalog so a same-name replacement
+cannot take over the existing root ID.
+
 On read-only macOS NTFS mounts, native paging can use a logical directory
 position after checking that it returns the same page as the driver's tagged
 position. If the positions disagree, the next scan uses the streaming
