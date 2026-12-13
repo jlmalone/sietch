@@ -55,7 +55,7 @@ private data class Enrollment(
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
     private val enrollmentFile by argument("enrollment-file")
-    private val maxSeconds by option("--max-seconds", help = "Time budget for enumerating and hashing").long().default(120L)
+    private val maxSeconds by option("--max-seconds", help = "Time budget for traversal, hashing and validation").long().default(120L)
     private val maxEntries by option("--max-entries", help = "Maximum filesystem entries examined").long().default(20_000L)
     private val maxHashBytes by option("--max-hash-bytes", help = "Maximum source bytes hashed").long().default(2_147_483_648L)
 
@@ -63,7 +63,11 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         try {
             runObservation()
         } catch (failure: ObservationDeferred) {
-            throw CliktError("Catalog scan deferred. ${failure.message}. Progress saved.", statusCode = 75)
+            val detail = failure.message?.trimEnd('.') ?: "Scan needs another cycle"
+            throw CliktError(
+                "Catalog scan deferred. $detail. The previous catalog, if any, is retained.",
+                statusCode = 75,
+            )
         } catch (failure: FileSystemException) {
             if (failure !is AccessDeniedException &&
                 failure.reason !in setOf("Permission denied", "Operation not permitted")

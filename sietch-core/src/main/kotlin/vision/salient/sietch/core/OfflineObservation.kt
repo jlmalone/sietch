@@ -453,6 +453,7 @@ private data class PublicationEvidence(
         }
         var savedPage = false
         var activePageSize = 0
+        var checkedDirectories = 0L
         fun saveProgress(path: String?, nextPageSize: Int) {
             if (progress == null || epoch == null || snapshot == null) return
             replaceObservation(progress, Json.encodeToString(
@@ -468,7 +469,10 @@ private data class PublicationEvidence(
                     failure.addSuppressed(error)
                 }
             }
-            throw failure
+            throw ObservationBudgetReached(
+                "${failure.message}. Fully checked $checkedDirectories directories during this cycle",
+                failure,
+            )
         }
         var workersStarted = false
         try {
@@ -507,6 +511,7 @@ private data class PublicationEvidence(
                     saveProgress(page.last().path, pageSize)
                     savedPage = true
                 }
+                checkedDirectories += page.size
                 activePageSize = 0
             }
         } catch (_: TimeoutException) {
@@ -777,7 +782,10 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         if (cursor != persisted) {
             try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
         }
-        throw failure
+        throw ObservationBudgetReached(
+            "${failure.message}. Fully checked ${cursor.checkedFiles} of $fileCount files",
+            failure,
+        )
     }
     try {
         FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
@@ -1204,7 +1212,7 @@ private fun <T : Any> resumePublication(
                 mutable -> "The staged catalog is preserved and the live checks restart next cycle"
                 else -> "The staged catalog and last confirmed snapshot checks are preserved"
             }
-            throw ObservationBudgetReached("Final $validationPhase reached the scan budget. $recovery", failure)
+            throw ObservationBudgetReached("Final $validationPhase deferred. ${failure.message}. $recovery", failure)
         }
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
         if (baseIdentity != liveBaseIdentity) throw IOException("Published base observation was replaced")
