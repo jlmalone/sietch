@@ -140,6 +140,21 @@ internal fun linuxScopedMetadata(path: Path, directory: Boolean = false): LinuxS
 internal data class DarwinSnapshotMount(val mountPoint: Path, val source: String, val filesystemId: Long)
 
 private const val DARWIN_STATFS_SIZE = 2168L
+private val darwinStatfs by lazy { darwinFsFunction("statfs") }
+private val darwinGetfsstat by lazy { darwinFsFunction("getfsstat") }
+
+private fun darwinFsFunction(name: String): Function? {
+    val symbol = when (System.getProperty("os.arch")) {
+        "aarch64", "arm64" -> name
+        "amd64", "x86_64" -> "$name\$INODE64"
+        else -> return null
+    }
+    return try {
+        NativeLibrary.getInstance("System").getFunction(symbol)
+    } catch (_: UnsatisfiedLinkError) {
+        null
+    }
+}
 
 internal fun darwinSnapshotMount(path: Path): DarwinSnapshotMount? {
     return darwinReadOnlyMount(path, "apfs", requiredFlags = 0x40000001)
@@ -151,16 +166,7 @@ internal fun darwinReadOnlyMountIdentity(path: Path, filesystem: String): String
     }
 
 private fun darwinReadOnlyMount(path: Path, filesystem: String, requiredFlags: Int): DarwinSnapshotMount? {
-    val statfs = try {
-        val library = NativeLibrary.getInstance("System")
-        when (System.getProperty("os.arch")) {
-            "aarch64", "arm64" -> library.getFunction("statfs")
-            "amd64", "x86_64" -> library.getFunction("statfs\$INODE64")
-            else -> return null
-        }
-    } catch (_: UnsatisfiedLinkError) {
-        return null
-    }
+    val statfs = darwinStatfs ?: return null
     // Darwin's 64-bit statfs ABI: f_flags, f_fstypename, f_mntonname, f_mntfromname.
     return Memory(DARWIN_STATFS_SIZE).use { stat ->
         stat.clear()
@@ -176,16 +182,7 @@ private fun darwinReadOnlyMount(path: Path, filesystem: String, requiredFlags: I
 }
 
 internal fun darwinHasNoNestedMounts(root: Path): Boolean {
-    val getfsstat = try {
-        val library = NativeLibrary.getInstance("System")
-        when (System.getProperty("os.arch")) {
-            "aarch64", "arm64" -> library.getFunction("getfsstat")
-            "amd64", "x86_64" -> library.getFunction("getfsstat\$INODE64")
-            else -> return false
-        }
-    } catch (_: UnsatisfiedLinkError) {
-        return false
-    }
+    val getfsstat = darwinGetfsstat ?: return false
     val nowait = 2
     val expected = getfsstat.invokeInt(arrayOf(null, 0, nowait))
     if (expected !in 1..256) return false
