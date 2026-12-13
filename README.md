@@ -49,6 +49,13 @@ identity, metadata, and device. Before publishing, Sietch also rechecks
 directory membership evidence, ignore rules, and the enrolled root.
 Until publication, the prior observation remains available.
 
+Bounded traversal also saves completed subtrees, their file observations, and
+the byte offset after each completed child in a cached directory listing.
+The next cycle can continue directly in the cached listing, and a different
+root or changed directory and ignore evidence invalidates saved progress.
+If a listing exceeds cache capacity, that directory still uses a streaming
+walk. Completed child subtrees remain reusable.
+
 File byte-verification times describe when those bytes were hashed. In-place
 edits can occur after metadata checks, so transfer cleanup still requires
 independent current byte verification. Final directory and ignore checks and

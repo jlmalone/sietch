@@ -35,11 +35,18 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
-            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_resume (id INTEGER PRIMARY KEY, root_identity TEXT NOT NULL, path TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listings (path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listing_pages (path TEXT NOT NULL, ordinal INTEGER NOT NULL, page BLOB NOT NULL, PRIMARY KEY(path, ordinal))")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS checkpoint_root (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
             it.executeUpdate("CREATE TEMP TABLE used_listings (path TEXT PRIMARY KEY)")
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_directories (
+                    path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, ignore_fingerprint TEXT,
+                    listing_offset INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0
+                )
+            """.trimIndent())
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_files (path TEXT PRIMARY KEY, observation TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -69,6 +76,9 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 it.executeUpdate("DELETE FROM large_listing_pages")
                 it.executeUpdate("DELETE FROM large_listings")
                 it.executeUpdate("DELETE FROM used_listings")
+                it.executeUpdate("DELETE FROM traversal_directories")
+                it.executeUpdate("DELETE FROM traversal_files")
+                it.executeUpdate("DELETE FROM traversal_epoch")
             }
             connection.prepareStatement("""
                 INSERT INTO checkpoint_root(id, identity) VALUES (1, ?)
@@ -91,24 +101,110 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         markListingUsed.executeUpdate()
     }
 
-    fun resumeAt(rootIdentity: String): Path? =
-        connection.prepareStatement("SELECT path FROM traversal_resume WHERE id = 1 AND root_identity = ?").use {
-            it.setString(1, rootIdentity)
+    data class TraversalDirectory(val evidence: PublicationDirectory, val offset: Long, val complete: Boolean)
+    data class TraversalEpoch(val started: String, val resumed: Boolean)
+
+    fun beginTraversal(base: String, started: String): TraversalEpoch {
+        val saved = connection.createStatement().use {
+            it.executeQuery("SELECT base, started FROM traversal_epoch WHERE id=1").use { rows ->
+                if (rows.next()) rows.getString(1) to rows.getString(2) else null
+            }
+        }
+        if (saved != null && saved.first == base) return TraversalEpoch(saved.second, resumed = true)
+        resetTraversal()
+        connection.prepareStatement("INSERT INTO traversal_epoch(id, base, started) VALUES (1, ?, ?)").use {
+            it.setString(1, base)
+            it.setString(2, started)
+            it.executeUpdate()
+        }
+        pending++
+        return TraversalEpoch(started, resumed = false)
+    }
+
+    fun enterDirectory(evidence: PublicationDirectory): TraversalDirectory {
+        val existing = connection.prepareStatement("""
+            SELECT fingerprint, ignore_fingerprint, listing_offset, complete FROM traversal_directories WHERE path=?
+        """.trimIndent()).use {
+            it.setString(1, evidence.path)
             it.executeQuery().use { rows ->
-                if (!rows.next()) return null
-                val path = Path.of(rows.getString(1))
-                path.takeIf { !it.isAbsolute && it.normalize() == it && it.none { part -> part.toString() == ".." } }
+                if (!rows.next()) null else TraversalDirectory(
+                    PublicationDirectory(evidence.path, rows.getString(1), rows.getString(2)), rows.getLong(3), rows.getBoolean(4),
+                )
+            }
+        }
+        if (existing != null) {
+            if (existing.evidence != evidence) throw TraversalChanged("Directory or ignore evidence changed: ${evidence.path}")
+            return existing
+        }
+        connection.prepareStatement("INSERT INTO traversal_directories(path, fingerprint, ignore_fingerprint) VALUES (?, ?, ?)").use {
+            it.setString(1, evidence.path)
+            it.setString(2, evidence.fingerprint)
+            it.setString(3, evidence.ignoreFingerprint)
+            it.executeUpdate()
+        }
+        if (++pending >= 256) flush()
+        return TraversalDirectory(evidence, offset = 0, complete = false)
+    }
+
+    private val directoryOffset = connection.prepareStatement("UPDATE traversal_directories SET listing_offset=? WHERE path=?")
+
+    fun advanceDirectory(path: String, offset: Long) {
+        directoryOffset.setLong(1, offset)
+        directoryOffset.setString(2, path)
+        if (directoryOffset.executeUpdate() != 1) throw IOException("Directory checkpoint is missing")
+        if (++pending >= 256) flush()
+    }
+
+    fun finishDirectory(path: String) {
+        connection.prepareStatement("UPDATE traversal_directories SET complete=1 WHERE path=?").use {
+            it.setString(1, path)
+            if (it.executeUpdate() != 1) throw IOException("Directory checkpoint is missing")
+        }
+        if (++pending >= 256) flush()
+    }
+
+    private val stageFile = connection.prepareStatement("""
+        INSERT INTO traversal_files(path, observation) VALUES (?, ?)
+        ON CONFLICT(path) DO UPDATE SET observation=excluded.observation
+    """.trimIndent())
+
+    fun stage(file: ObservedFile) {
+        stageFile.setString(1, file.relativePath)
+        stageFile.setString(2, Json.encodeToString(ObservedFile.serializer(), file))
+        stageFile.executeUpdate()
+        if (++pending >= 256) flush()
+    }
+
+    fun stagedDirectories(check: () -> Unit): List<PublicationDirectory> =
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT path, fingerprint, ignore_fingerprint, complete FROM traversal_directories").use { rows ->
+                buildList {
+                    while (rows.next()) {
+                        check()
+                        if (!rows.getBoolean(4)) throw IOException("Directory traversal is incomplete")
+                        add(PublicationDirectory(rows.getString(1), rows.getString(2), rows.getString(3)))
+                    }
+                }
             }
         }
 
-    fun rememberResume(rootIdentity: String, path: Path) {
-        connection.prepareStatement("""
-            INSERT INTO traversal_resume(id, root_identity, path) VALUES (1, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET root_identity = excluded.root_identity, path = excluded.path
-        """.trimIndent()).use {
-            it.setString(1, rootIdentity)
-            it.setString(2, path.toString())
-            it.executeUpdate()
+    fun stagedFiles(check: () -> Unit): List<ObservedFile> =
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT observation FROM traversal_files ORDER BY path").use { rows ->
+                buildList {
+                    while (rows.next()) {
+                        check()
+                        add(Json.decodeFromString<ObservedFile>(rows.getString(1)))
+                    }
+                }
+            }
+        }
+
+    fun resetTraversal() {
+        connection.createStatement().use {
+            it.executeUpdate("DELETE FROM traversal_directories")
+            it.executeUpdate("DELETE FROM traversal_files")
+            it.executeUpdate("DELETE FROM traversal_epoch")
         }
         pending++
     }
@@ -163,6 +259,26 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 if (current.available() == 0 && !nextPage()) return -1
                 return current.read(buffer, offset, length)
             }
+
+            override fun skip(count: Long): Long {
+                if (count <= 0) return 0
+                val consumed = position - current.available()
+                val skipped = minOf(count, bytes - consumed)
+                val target = consumed + skipped
+                if (target == bytes) {
+                    position = bytes
+                    current = ByteArray(0).inputStream()
+                } else {
+                    val within = target % PAGE_BYTES
+                    position = target - within
+                    current = ByteArray(0).inputStream()
+                    if (within != 0L) {
+                        if (!nextPage()) throw IOException("Cached directory listing is incomplete")
+                        current.skipNBytes(within)
+                    }
+                }
+                return skipped
+            }
         }
     }
 
@@ -195,10 +311,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
-    fun recordListing(path: String, identity: String, listing: ByteArray) {
-        if (listing.isEmpty()) return
+    fun recordListing(path: String, identity: String, listing: ByteArray): Boolean {
+        if (listing.isEmpty()) return false
         val updatedTotal = listingTotalAfterReplacement(path, listing.size.toLong())
-        if (updatedTotal > LISTING_LIMIT) return
+        if (updatedTotal > LISTING_LIMIT) return false
         deleteListing(path, "large_listing_pages")
         deleteListing(path, "large_listings")
         connection.prepareStatement("""
@@ -213,11 +329,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         listingBytes = updatedTotal
         noteListing(path)
         if (++pending >= 32) flush()
+        return true
     }
 
-    fun recordLargeListing(path: String, identity: String, size: Long, input: InputStream, check: () -> Unit) {
+    fun recordLargeListing(path: String, identity: String, size: Long, input: InputStream, check: () -> Unit): Boolean {
         val updatedTotal = listingTotalAfterReplacement(path, size)
-        if (updatedTotal > LISTING_LIMIT) return
+        if (updatedTotal > LISTING_LIMIT) return false
         transactListing {
             deleteListing(path, "native_listings")
             deleteListing(path, "large_listing_pages")
@@ -249,6 +366,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         noteListing(path)
         pending++
         flush()
+        return true
     }
 
     private inline fun transactListing(write: () -> Unit) {
@@ -325,7 +443,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM visited_entries")
             it.executeUpdate("DELETE FROM observed_files")
-            it.executeUpdate("DELETE FROM traversal_resume")
             if (pruneListings) {
                 it.executeUpdate("DELETE FROM native_listings WHERE path NOT IN (SELECT path FROM used_listings)")
                 it.executeUpdate("DELETE FROM large_listing_pages WHERE path NOT IN (SELECT path FROM used_listings)")
@@ -333,6 +450,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
             it.executeUpdate("DELETE FROM used_listings")
         }
+        resetTraversal()
         connection.commit()
         pending = 0
         listingBytes = null

@@ -9,6 +9,7 @@ import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
+import java.io.EOFException
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.FilterOutputStream
@@ -22,6 +23,7 @@ import java.nio.file.FileVisitResult
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
@@ -138,7 +140,6 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     private var newEntries = 0L
     private var bytesHashed = 0L
     private var listingSpoolBytes = 0L
-    var nextEntry: Path? = null
 
     fun reserveListingSpool(bytes: Int): Boolean {
         if (listingSpoolBytes + bytes > 64L * 1024 * 1024) return false
@@ -181,7 +182,9 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
 }
 
 @Serializable
-private data class PublicationDirectory(val path: String, val fingerprint: String, val ignoreFingerprint: String?)
+internal data class PublicationDirectory(val path: String, val fingerprint: String, val ignoreFingerprint: String?)
+
+internal class TraversalChanged(message: String) : IOException(message)
 
 @Serializable
 private data class PublicationEvidence(
@@ -193,7 +196,7 @@ private data class PublicationEvidence(
         if (root.toString() != rootPath ||
             Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()?.toString() != rootFileKey ||
             Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS).toString() != device
-        ) throw IOException("Root identity changed during scan")
+        ) throw TraversalChanged("Root identity changed during scan")
         return root
     }
 
@@ -202,9 +205,9 @@ private data class PublicationEvidence(
         for (directory in directories) {
             work.check()
             val path = publicationPath(root, directory.path)
-            if (changeIndicators(path).fingerprint != directory.fingerprint) throw IOException("Directory changed during scan")
+            if (changeIndicators(path).fingerprint != directory.fingerprint) throw TraversalChanged("Directory changed during scan")
             if (ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint) {
-                throw IOException("Ignore rules changed during scan")
+                throw TraversalChanged("Ignore rules changed during scan")
             }
         }
         work.check()
@@ -214,7 +217,7 @@ private data class PublicationEvidence(
 @Serializable
 private data class PendingPublication(
     val baseRevision: Long?, val baseObservedAt: String?, val stagedIdentity: String,
-    val evidence: PublicationEvidence, val fileIndexIdentity: String, val fileCount: Int,
+    val evidence: PublicationEvidence, val fileIndexIdentity: String, val fileCount: Int, val unchanged: Boolean,
 )
 
 @Serializable
@@ -389,13 +392,15 @@ fun observeRoot(
                     work.check()
                     require(previous == null || previous.originId == originId && previous.rootId == rootId)
                     val resumed = if (limits == null) null else resumePublication(
-                        originId, rootId, previous, current, pendingFiles, work, resolveRoot,
+                        originId, rootId, previous, current, pendingFiles, work, resolveRoot, enumeration,
                     )
+                    var freshTraversal = false
                     val observation = resumed ?: collectObservation(
                         originId, rootId, previous, resolveRoot, work, checkpoint, enumeration,
                     ).let { result ->
+                        freshTraversal = !result.resumedTraversal
                         when {
-                            result.observation == previous -> result.evidence.validate(resolveRoot, work)
+                            result.observation == previous && freshTraversal -> result.evidence.validate(resolveRoot, work)
                             limits == null -> replaceObservationFile(current, beforePublish = {
                                 result.evidence.validate(resolveRoot, work)
                             }) { file -> writePublicationFile(file, RootObservation.serializer(), result.observation, work) }
@@ -411,23 +416,33 @@ fun observeRoot(
                                     val pending = PendingPublication(
                                         previous?.revision, previous?.observedAt, stagedIdentity(pendingFiles.observation),
                                         result.evidence, stagedIdentity(pendingFiles.fileIndex), result.observation.files.size,
+                                        result.observation == previous,
                                     )
                                     writePublicationFile(file, PendingPublication.serializer(), pending, work)
                                 }
-                                result.evidence.validate(resolveRoot, work)
-                                Files.move(pendingFiles.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
+                                if (freshTraversal) {
+                                    result.evidence.validate(resolveRoot, work)
+                                    Files.move(pendingFiles.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
+                                } else {
+                                    resumePublication(originId, rootId, previous, current, pendingFiles, work, resolveRoot, enumeration)
+                                        ?: throw TraversalChanged("Resumed traversal no longer matches the observed tree")
+                                }
                             }
                         }
                         result.observation
                     }
                     runCatching { pendingFiles.discard() }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
-                    runCatching { enumeration?.finishScan(pruneListings = resumed == null) }
+                    runCatching { enumeration?.finishScan(pruneListings = freshTraversal) }
                     runCatching { Files.deleteIfExists(checkpointPath) }
                     runCatching { checkpoint.discardPartial() }
                     observation
                 } catch (failure: Exception) {
                     try {
+                        if (failure is TraversalChanged || failure is NoSuchFileException) {
+                            pendingFiles.discard()
+                            enumeration?.resetTraversal()
+                        }
                         checkpoint.flush()
                         enumeration?.flush()
                         replaceObservation(state.resolve("scan-failed"), Instant.now().toString())
@@ -446,11 +461,12 @@ fun observeRoot(
 private data class CollectedObservation(
     val observation: RootObservation,
     val evidence: PublicationEvidence,
+    val resumedTraversal: Boolean,
 )
 
 private fun resumePublication(
     originId: String, rootId: String, previous: RootObservation?, current: Path, files: PublicationFiles,
-    work: ObservationWork, resolveRoot: () -> Path,
+    work: ObservationWork, resolveRoot: () -> Path, enumeration: EnumerationCheckpoint?,
 ): RootObservation? {
     if (Files.notExists(files.marker, NOFOLLOW_LINKS)) return null
     val candidate = try {
@@ -462,8 +478,9 @@ private fun resumePublication(
         val root = pending.evidence.checkedRoot(resolveRoot)
         validatePendingFiles(pending, files, root, work)
         val observation = readPublicationFile(files.observation, RootObservation.serializer(), work)
+        val expectedRevision = if (pending.unchanged) previous?.revision else Math.addExact(previous?.revision ?: 0L, 1L)
         if (observation.originId != originId || observation.rootId != rootId ||
-            observation.revision != Math.addExact(previous?.revision ?: 0L, 1L) ||
+            observation.revision != expectedRevision || (pending.unchanged && observation != previous) ||
             observation.files.size != pending.fileCount
         ) throw IOException("Pending observation no longer matches its enrolled root")
         pending.evidence.validate(resolveRoot, work)
@@ -479,9 +496,10 @@ private fun resumePublication(
         // An invalid candidate is disposable. The previous published root
         // remains authoritative and the next traversal can still reuse hashes.
         files.discard()
+        enumeration?.resetTraversal()
         return null
     }
-    Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
+    if (candidate != previous) Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
     return candidate
 }
 
@@ -502,13 +520,14 @@ private fun collectObservation(
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
     enumeration?.bindRoot(rootIdentity)
+    val base = "$originId/$rootId/${previous?.revision}/${previous?.observedAt}"
+    val epoch = enumeration?.beginTraversal(base, started.toString())
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles = previous?.files.orEmpty().associateBy(ObservedFile::relativePath)
     val files = mutableListOf<ObservedFile>()
     val rules = SietchIgnoreChain.create()
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
-    val directories = mutableMapOf<Path, String>()
-    val ignoreObservations = mutableMapOf<Path, ChangeIndicators?>()
+    val directories = mutableMapOf<Path, EnumerationCheckpoint.TraversalDirectory>()
 
     fun visit(path: Path, attributes: BasicFileAttributes, directory: Boolean) {
         if (enumeration == null) work.entry(directory)
@@ -523,10 +542,13 @@ private fun collectObservation(
             if (indicators.device != device)
                 throw IOException("Nested mount prevents complete enumeration")
 
-            directories[dir] = indicators.fingerprint
             val ignoreFile = dir.resolve(".sietchignore")
             val before = ignoreIndicators(ignoreFile)
-            ignoreObservations[ignoreFile] = before
+            val evidence = PublicationDirectory(
+                root.relativize(dir).toString(), indicators.fingerprint, before?.let { "${it.fingerprint}:${it.size}" },
+            )
+            directories[dir] = enumeration?.enterDirectory(evidence)
+                ?: EnumerationCheckpoint.TraversalDirectory(evidence, offset = 0, complete = false)
             if (before != null) {
                 val bytes = Files.newInputStream(ignoreFile, NOFOLLOW_LINKS).use {
                     it.readNBytes(MAX_IGNORE_FILE_BYTES + 1)
@@ -571,22 +593,14 @@ private fun collectObservation(
                 if (enumeration == null) checkpoint.record(observed)
                 else enumeration.record(observed)
             }
-            files += observed
+            if (enumeration == null) files += observed else enumeration.stage(observed)
             return FileVisitResult.CONTINUE
         }
     }
     try {
         if (useNative || enumeration != null) {
-            val resume = enumeration?.resumeAt(rootIdentity)?.let(root::resolve)
-            walkListed(root, root, visitor, work, enumeration, directories, useNative, resume)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative)
         } else Files.walkFileTree(root, visitor)
-    } catch (failure: ObservationBudgetReached) {
-        try {
-            work.nextEntry?.let { enumeration?.rememberResume(rootIdentity, root.relativize(it)) }
-        } catch (checkpointFailure: Exception) {
-            failure.addSuppressed(checkpointFailure)
-        }
-        throw failure
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
@@ -595,21 +609,18 @@ private fun collectObservation(
         return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration, nativeWalk = true)
     }
 
-    val evidence = PublicationEvidence(root.toString(), device.toString(), rootAttributes.fileKey().toString(), directories.map { (directory, indicators) ->
-        work.check()
-        val ignore = ignoreObservations[directory.resolve(".sietchignore")]
-        PublicationDirectory(root.relativize(directory).toString(), indicators, ignore?.let { "${it.fingerprint}:${it.size}" })
-    })
+    val completeDirectories = enumeration?.stagedDirectories(work::check) ?: directories.values.map { it.evidence }
+    val evidence = PublicationEvidence(root.toString(), device.toString(), rootAttributes.fileKey().toString(), completeDirectories)
 
     work.check()
-    val orderedFiles = files.sortedBy(ObservedFile::relativePath)
+    val orderedFiles = (enumeration?.stagedFiles(work::check) ?: files).sortedBy(ObservedFile::relativePath)
     // observedAt belongs to the immutable revision exchanged by CHOAM.
     // A successful unchanged scan advances the separate local freshness marker.
     val observation = if (previous != null && previous.files == orderedFiles) previous else RootObservation(
-        originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
+        originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), epoch?.started ?: started.toString(),
         orderedFiles,
     )
-    return CollectedObservation(observation, evidence)
+    return CollectedObservation(observation, evidence, resumedTraversal = epoch?.resumed == true)
 }
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
@@ -618,11 +629,9 @@ private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
 private fun walkListed(
     root: Path, path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork,
     enumeration: EnumerationCheckpoint?,
-    directories: Map<Path, String>,
+    directories: Map<Path, EnumerationCheckpoint.TraversalDirectory>,
     native: Boolean,
-    resume: Path?,
 ) {
-    work.nextEntry = path
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     if (!attrs.isDirectory) {
@@ -630,31 +639,33 @@ private fun walkListed(
         return
     }
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
-    val identity = directories.getValue(path)
+    val checkpoint = directories.getValue(path)
+    val identity = checkpoint.evidence.fingerprint
     val relative = root.relativize(path).toString()
-    val preferred = resume?.takeIf { it != path && it.startsWith(path) }
-        ?.let { path.resolve(path.relativize(it).getName(0)) }
-        ?.takeIf { !Files.notExists(it, NOFOLLOW_LINKS) }
-    // The hint only changes visit order. The complete listing below must still
-    // contain the preferred child before the directory can contribute evidence.
-    if (preferred != null) walkListed(root, preferred, visitor, work, enumeration, directories, native, resume)
-    var foundPreferred = preferred == null
-    fun walkChild(child: Path) {
-        if (child == preferred) foundPreferred = true
-        else walkListed(root, child, visitor, work, enumeration, directories, native, null)
-        // Once the child returns, the next budget check belongs to this listing.
-        work.nextEntry = path
+    if (checkpoint.complete) {
+        visitor.postVisitDirectory(path, null)
+        return
     }
-    work.nextEntry = path
+    fun walkChild(child: Path) {
+        walkListed(root, child, visitor, work, enumeration, directories, native)
+    }
     fun checkDirectory() {
-        if (changeIndicators(path).fingerprint != identity) throw IOException("Directory changed during enumeration")
+        if (changeIndicators(path).fingerprint != identity) throw TraversalChanged("Directory changed during enumeration")
+    }
+    fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
+        visitListedChildren(path, input, work, offset) { child, end ->
+            walkChild(child)
+            if (persisted) enumeration?.advanceDirectory(relative, end)
+        }
     }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         cached.use {
             checkDirectory()
-            visitListedChildren(path, it, work, ::walkChild)
+            visitListing(it, persisted = true, offset = checkpoint.offset)
         }
+    } else if (checkpoint.offset != 0L) {
+        throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
     } else if (native) {
         readNativeListing(path, work) { file, size ->
             checkDirectory()
@@ -662,13 +673,13 @@ private fun walkListed(
                 val listing = Channels.newInputStream(file).readNBytes(size.toInt())
                 if (listing.size.toLong() != size) throw IOException("Incomplete directory listing")
                 if (listing.isNotEmpty() && listing.last() != 0.toByte()) throw IOException("Incomplete directory listing")
-                enumeration?.recordListing(relative, identity, listing)
-                visitListedChildren(path, listing.inputStream(), work, ::walkChild)
+                val persisted = enumeration?.recordListing(relative, identity, listing) == true
+                visitListing(listing.inputStream(), persisted)
             } else {
-                enumeration?.recordLargeListing(relative, identity, size, Channels.newInputStream(file), work::check)
+                val persisted = enumeration?.recordLargeListing(relative, identity, size, Channels.newInputStream(file), work::check) == true
                 file.position(0)
                 checkDirectory()
-                visitListedChildren(path, Channels.newInputStream(file), work, ::walkChild)
+                visitListing(Channels.newInputStream(file), persisted)
             }
         }
     } else {
@@ -677,7 +688,6 @@ private fun walkListed(
         try {
             Files.newDirectoryStream(path).use { stream ->
                 for (child in stream) {
-                    work.nextEntry = path
                     work.check()
                     val listing = buffered
                     if (listing != null || spool != null) {
@@ -696,14 +706,14 @@ private fun walkListed(
                             if (!spill.append(prefix)) {
                                 spill.close()
                                 spool = null
-                                visitListedChildren(path, prefix.inputStream(), work, ::walkChild)
+                                visitListing(prefix.inputStream(), persisted = false)
                             }
                         }
                         val spill = spool
                         if (spill != null) {
                             if (spill.append(bytes)) continue
                             // An oversized directory still supports streaming traversal.
-                            visitListedChildren(path, spill.rewind(), work, ::walkChild)
+                            visitListing(spill.rewind(), persisted = false)
                             spill.close()
                             spool = null
                         }
@@ -714,13 +724,13 @@ private fun walkListed(
             checkDirectory()
             val spill = spool
             if (spill != null) {
-                enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check)
+                val persisted = enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
                 checkDirectory()
-                visitListedChildren(path, spill.rewind(), work, ::walkChild)
+                visitListing(spill.rewind(), persisted)
             } else {
                 buffered?.toByteArray()?.let { listing ->
-                    enumeration?.recordListing(relative, identity, listing)
-                    visitListedChildren(path, listing.inputStream(), work, ::walkChild)
+                    val persisted = enumeration?.recordListing(relative, identity, listing) == true
+                    visitListing(listing.inputStream(), persisted)
                 }
             }
         } catch (failure: DirectoryIteratorException) {
@@ -729,8 +739,9 @@ private fun walkListed(
             spool?.close()
         }
     }
-    if (!foundPreferred) throw IOException("Resumed child was absent from its directory listing")
+    checkDirectory()
     visitor.postVisitDirectory(path, null)
+    enumeration?.finishDirectory(relative)
 }
 
 private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
@@ -779,7 +790,18 @@ private fun checkedListedChild(parent: Path, name: String): Path {
     return child
 }
 
-private fun visitListedChildren(parent: Path, input: InputStream, work: ObservationWork, visit: (Path) -> Unit) {
+private fun visitListedChildren(parent: Path, input: InputStream, work: ObservationWork,
+                                offset: Long, visit: (Path, Long) -> Unit) {
+    if (offset < 0) throw TraversalChanged("Invalid directory listing cursor")
+    if (offset > 0) {
+        try {
+            input.skipNBytes(offset - 1)
+            if (input.read() != 0) throw TraversalChanged("Directory listing cursor is between entries")
+        } catch (_: EOFException) {
+            throw TraversalChanged("Directory listing cursor exceeds the cached listing")
+        }
+    }
+    var position = offset
     val name = ByteArrayOutputStream()
     val buffer = ByteArray(16 * 1024)
     while (true) {
@@ -791,11 +813,12 @@ private fun visitListedChildren(parent: Path, input: InputStream, work: Observat
             if (buffer[index] != 0.toByte()) continue
             appendListingNameBytes(name, buffer, start, index - start)
             work.check()
-            visit(checkedListedChild(parent, name.toByteArray().decodeToString(throwOnInvalidSequence = true)))
+            visit(checkedListedChild(parent, name.toByteArray().decodeToString(throwOnInvalidSequence = true)), position + index + 1)
             name.reset()
             start = index + 1
         }
         appendListingNameBytes(name, buffer, start, count - start)
+        position += count
     }
     if (name.size() != 0) throw IOException("Incomplete directory listing")
 }
