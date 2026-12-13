@@ -33,6 +33,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_resume (id INTEGER PRIMARY KEY, root_identity TEXT NOT NULL, path TEXT NOT NULL)")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -45,6 +46,28 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     )
     private var pending = 0
     private var listingBytes: Long? = null
+
+    fun resumeAt(rootIdentity: String): Path? =
+        connection.prepareStatement("SELECT path FROM traversal_resume WHERE id = 1 AND root_identity = ?").use {
+            it.setString(1, rootIdentity)
+            it.executeQuery().use { rows ->
+                if (!rows.next()) return null
+                val path = Path.of(rows.getString(1))
+                path.takeIf { !it.isAbsolute && it.normalize() == it && it.none { part -> part.toString() == ".." } }
+            }
+        }
+
+    fun rememberResume(rootIdentity: String, path: Path) {
+        connection.prepareStatement("""
+            INSERT INTO traversal_resume(id, root_identity, path) VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET root_identity = excluded.root_identity, path = excluded.path
+        """.trimIndent()).use {
+            it.setString(1, rootIdentity)
+            it.setString(2, path.toString())
+            it.executeUpdate()
+        }
+        pending++
+    }
 
     fun listing(path: String, identity: String): ByteArray? =
         connection.prepareStatement("SELECT listing FROM native_listings WHERE path = ? AND identity = ?").use {
@@ -142,6 +165,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("DELETE FROM observed_files")
             it.executeUpdate("DELETE FROM native_listings")
             it.executeUpdate("DELETE FROM native_backend")
+            it.executeUpdate("DELETE FROM traversal_resume")
         }
         connection.commit()
         pending = 0

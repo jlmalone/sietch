@@ -125,6 +125,8 @@ private class ObservationCheckpoint(private val path: Path) {
     }
 }
 
+private class ObservationBudgetReached(message: String) : IOException(message)
+
 private class ObservationWork(private val limits: ObservationLimits?, val state: Path) {
     private val started = System.nanoTime()
     private var directories = 0L
@@ -132,6 +134,7 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     private var newEntries = 0L
     private var bytesHashed = 0L
     private var nativeSpoolBytes = 0L
+    var nextEntry: Path? = null
 
     fun reserveNativeSpool(bytes: Int) {
         if (nativeSpoolBytes + bytes > 64L * 1024 * 1024) {
@@ -145,7 +148,7 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     fun check() {
         if (Thread.currentThread().isInterrupted) throw IOException("Scan interrupted")
         if (limits != null && System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(limits.seconds)) {
-            throw IOException("Scan time budget exhausted")
+            throw ObservationBudgetReached("Scan time budget exhausted")
         }
     }
 
@@ -159,7 +162,7 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     fun entry(directory: Boolean, charge: Boolean = true) {
         check()
         if (charge) {
-            if (limits != null && newEntries >= limits.entries) throw IOException("Scan entry budget exhausted")
+            if (limits != null && newEntries >= limits.entries) throw ObservationBudgetReached("Scan entry budget exhausted")
             newEntries++
         }
         entries++
@@ -350,8 +353,17 @@ private fun collectObservation(
         }
     }
     try {
-        if (useNative || enumeration != null) walkListed(root, root, visitor, work, enumeration, useNative)
-        else Files.walkFileTree(root, visitor)
+        if (useNative || enumeration != null) {
+            val resume = enumeration?.resumeAt(rootIdentity)?.let(root::resolve)
+            walkListed(root, root, visitor, work, enumeration, useNative, resume)
+        } else Files.walkFileTree(root, visitor)
+    } catch (failure: ObservationBudgetReached) {
+        try {
+            work.nextEntry?.let { enumeration?.rememberResume(rootIdentity, root.relativize(it)) }
+        } catch (checkpointFailure: Exception) {
+            failure.addSuppressed(checkpointFailure)
+        }
+        throw failure
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
@@ -394,7 +406,9 @@ private fun walkListed(
     root: Path, path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork,
     enumeration: EnumerationCheckpoint?,
     native: Boolean,
+    resume: Path?,
 ) {
+    work.nextEntry = path
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     if (!attrs.isDirectory) {
@@ -404,7 +418,18 @@ private fun walkListed(
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
     val identity = changeIndicators(path).first
     val relative = root.relativize(path).toString()
-    fun walkChild(child: Path) = walkListed(root, child, visitor, work, enumeration, native)
+    val preferred = resume?.takeIf { it != path && it.startsWith(path) }
+        ?.let { path.resolve(path.relativize(it).getName(0)) }
+        ?.takeIf { !Files.notExists(it, NOFOLLOW_LINKS) }
+    // The hint only changes visit order. The complete listing below must still
+    // contain the preferred child before the directory can contribute evidence.
+    if (preferred != null) walkListed(root, preferred, visitor, work, enumeration, native, resume)
+    var foundPreferred = preferred == null
+    fun walkChild(child: Path) {
+        if (child == preferred) foundPreferred = true
+        else walkListed(root, child, visitor, work, enumeration, native, null)
+    }
+    work.nextEntry = path
     fun checkDirectory() {
         if (changeIndicators(path).first != identity) throw IOException("Directory changed during enumeration")
     }
@@ -458,6 +483,7 @@ private fun walkListed(
             visitListedChildren(path, listing.inputStream(), work, ::walkChild)
         }
     }
+    if (!foundPreferred) throw IOException("Resumed child was absent from its directory listing")
     visitor.postVisitDirectory(path, null)
 }
 
@@ -574,7 +600,7 @@ private fun hashObservedFile(
         while (offset < size) {
             try {
                 work.check()
-                if (work.hashAllowance(buffer.size) == 0) throw IOException("Scan hash budget exhausted")
+                if (work.hashAllowance(buffer.size) == 0) throw ObservationBudgetReached("Scan hash budget exhausted")
             } catch (error: IOException) {
                 if (!Thread.currentThread().isInterrupted) persistProgress()
                 throw error
