@@ -74,6 +74,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isZfs: Boolean get() = this == LINUX_ZFS_X64 || this == LINUX_ZFS_ARM64
     val isNtfs3: Boolean get() = this == LINUX_NTFS3_X64 || this == LINUX_NTFS3_ARM64
     val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
+    val isErofs: Boolean get() = this == LINUX_EROFS_X64 || this == LINUX_EROFS_ARM64
     val requiresExactDirectorySizeAtEnd: Boolean
         get() = isSquashfs || this == LINUX_HFS_X64 || this == LINUX_HFS_ARM64 ||
             this == LINUX_HFSPLUS_X64 || this == LINUX_HFSPLUS_ARM64 ||
@@ -81,7 +82,7 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isNilfs2: Boolean get() = this == LINUX_NILFS2_X64 || this == LINUX_NILFS2_ARM64
     val requiresPageBoundaryProbe: Boolean get() = isNilfs2 || this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
     val requiresDirectorySizeAtEnd: Boolean
-        get() = requiresExactDirectorySizeAtEnd || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
+        get() = requiresExactDirectorySizeAtEnd || isErofs || this == LINUX_ISO9660_X64 || this == LINUX_ISO9660_ARM64
     val hasDarwinDirectoryHint: Boolean get() = this == DARWIN_NTFS_READ_ONLY || this == DARWIN_HFS_READ_ONLY
     val usesTerminalCursor: Boolean get() = isZfs || hasDarwinDirectoryHint
 
@@ -441,7 +442,9 @@ internal class NativeDirectoryPages private constructor(
                 val position = seek.invokeLong(arrayOf(descriptor, 0L, 1))
                 val directorySize = seek.invokeLong(arrayOf(descriptor, 0L, 2))
                 if (directorySize < 0 || position < directorySize || position < offset ||
-                    (backend.requiresExactDirectorySizeAtEnd && position != directorySize)
+                    (backend.requiresExactDirectorySizeAtEnd && position != directorySize) ||
+                    // Newer EROFS drivers may emit an omitted dot after the last on-disk entry.
+                    (backend.isErofs && position - directorySize > 1)
                 ) {
                     throw IOException("Native listing did not establish the directory end")
                 }

@@ -168,8 +168,9 @@ The final validation pass still runs within one cycle.
 
 Read-only Linux EROFS mounts with a unique mount ID also support native
 directory checkpoints on x86-64 and arm64. Sietch verifies the preceding
-page before advancing from a saved offset. Final publication validation
-still runs within one cycle.
+page before advancing from a saved offset. An empty read confirms the end
+only at the on-disk directory size or one position later for a synthesized
+dot entry. Final publication validation still runs within one cycle.
 [Linux EROFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/erofs/dir.c)
 
 Read-only Linux SquashFS mounts with a unique mount ID use the same
