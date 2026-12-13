@@ -42,7 +42,7 @@ import java.util.HexFormat
 import java.util.Timer
 import java.util.TimerTask
 import java.util.UUID
-import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -477,6 +477,7 @@ private data class PublicationEvidence(
         var lastConfirmedPath = saved?.lastPath
         var activePageSize = 0
         var checkedDirectories = 0L
+        val changedDirectories = ConcurrentLinkedQueue<String>()
         fun saveProgress(path: String?, nextPageSize: Int) {
             if (progress == null || epoch == null || snapshot == null) return
             replaceObservation(progress, Json.encodeToString(
@@ -484,6 +485,8 @@ private data class PublicationEvidence(
             ))
         }
         fun deferValidation(failure: ObservationBudgetReached): Nothing {
+            val changed = changedDirectories.toList()
+            if (changed.isNotEmpty()) throw DirectoryBatchEvidenceChanged(changed).apply { addSuppressed(failure) }
             if (activePageSize > 1) {
                 try {
                     // Shrink the next attempt without claiming any additional checks.
@@ -507,19 +510,18 @@ private data class PublicationEvidence(
                 } else {
                     workersStarted = true
                     val tasks = (0 until 4).map { worker ->
-                        workers.submit(Callable<List<String>> {
-                            buildList {
-                                for (index in worker until page.size step 4) {
-                                    try {
-                                        validateDirectory(page[index])
-                                    } catch (changed: DirectoryEvidenceChanged) {
-                                        add(changed.relativeDirectory)
-                                    }
+                        workers.submit {
+                            for (index in worker until page.size step 4) {
+                                try {
+                                    validateDirectory(page[index])
+                                } catch (changed: DirectoryEvidenceChanged) {
+                                    changedDirectories.add(changed.relativeDirectory)
                                 }
                             }
-                        })
+                        }
                     }
-                    val changed = tasks.flatMap { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
+                    tasks.forEach { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
+                    val changed = changedDirectories.toList()
                     if (changed.isNotEmpty()) throw DirectoryBatchEvidenceChanged(changed)
                 }
                 if (progress != null && epoch != null && snapshot != null) {
@@ -800,7 +802,10 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         }
     } else null
     var activeBatch = 0
+    val changedFiles = ConcurrentLinkedQueue<String>()
     fun defer(failure: ObservationBudgetReached): Nothing {
+        val changed = changedFiles.toList()
+        if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed).apply { addSuppressed(failure) }
         if (resumable && activeBatch > 1) cursor = cursor.copy(nextBatchSize = activeBatch / 2)
         if (cursor != persisted) {
             try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
@@ -846,19 +851,18 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         pending.evidence.validateFile(root, batch.single(), work)
                     } else {
                         val tasks = (0 until minOf(workerCount, count)).map { worker ->
-                            workers.submit(Callable<List<String>> {
-                                buildList {
-                                    for (index in worker until count step workerCount) {
-                                        try {
-                                            pending.evidence.validateFile(root, batch[index], work)
-                                        } catch (changed: FileEvidenceChanged) {
-                                            add(changed.relativeFile)
-                                        }
+                            workers.submit {
+                                for (index in worker until count step workerCount) {
+                                    try {
+                                        pending.evidence.validateFile(root, batch[index], work)
+                                    } catch (changed: FileEvidenceChanged) {
+                                        changedFiles.add(changed.relativeFile)
                                     }
                                 }
-                            })
+                            }
                         }
-                        val changed = tasks.flatMap { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
+                        tasks.forEach { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
+                        val changed = changedFiles.toList()
                         if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
                     }
                     cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
