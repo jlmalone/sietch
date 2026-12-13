@@ -57,6 +57,8 @@ recording its summary and index from a receipt tied to the installed file.
 Every bounded scan validates the staged file metadata before publication,
 including unchanged scans. Sietch persists validation progress periodically
 so a forced stop can resume close to the last completed record.
+The `observe` command exits with status 75 when the scan budget is reached
+and checkpoint state is saved. The previous catalog remains available.
 
 Bounded traversal also saves completed subtrees, their file observations, and
 the byte offset after each completed child in a cached directory listing.

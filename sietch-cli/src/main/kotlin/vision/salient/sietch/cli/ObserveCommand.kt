@@ -9,6 +9,7 @@ import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
+import vision.salient.sietch.core.ObservationDeferred
 import vision.salient.sietch.core.observeRootSummary
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
@@ -37,6 +38,8 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
     override fun run() {
         try {
             runObservation()
+        } catch (failure: ObservationDeferred) {
+            throw CliktError("Catalog scan deferred. ${failure.message}. Progress saved.", statusCode = 75)
         } catch (failure: FileSystemException) {
             if (failure !is AccessDeniedException &&
                 failure.reason !in setOf("Permission denied", "Operation not permitted")
@@ -57,7 +60,8 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         val relative = Path.of(enrollment.relativeRoot)
         require(!relative.isAbsolute && relative.toString().isNotEmpty() && relative.none { it.toString() in listOf(".", "..") })
         val state = file.parent.toRealPath().resolve(enrollment.rootId)
-        val initialRoot = resolveEnrolledRoot(enrollment, relative)
+        val mount = findEnrolledMount(enrollment)
+        val initialRoot = resolveEnrolledRoot(mount, relative)
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
@@ -69,7 +73,8 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                     "bytesHashed=${metrics.bytesHashed} elapsedMs=${metrics.elapsedMillis}", err = true)
             },
         ) {
-            val root = resolveEnrolledRoot(enrollment, relative)
+            require(matchesEnrollment(mount, enrollment)) { "Enrolled volume changed during scan" }
+            val root = resolveEnrolledRoot(mount, relative)
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
             root
         }
@@ -77,19 +82,24 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
     }
 }
 
-private fun resolveEnrolledRoot(enrollment: Enrollment, relative: Path): Path {
+private fun matchesEnrollment(mount: Path, enrollment: Enrollment): Boolean {
+    val info = volumeInfo(mount)
+    return info["Mount Point"] == mount.toString() &&
+        info["Volume UUID"].equals(enrollment.volumeUuid, ignoreCase = true) &&
+        info["Disk / Partition UUID"].equals(enrollment.partitionUuid, ignoreCase = true)
+}
+
+private fun findEnrolledMount(enrollment: Enrollment): Path {
     val candidates = Files.list(Path.of("/Volumes")).use { mounts ->
         mounts.filter { Files.isDirectory(it, NOFOLLOW_LINKS) }
-            .filter { mount ->
-                val info = volumeInfo(mount)
-                info["Mount Point"] == mount.toString() &&
-                    info["Volume UUID"].equals(enrollment.volumeUuid, ignoreCase = true) &&
-                    info["Disk / Partition UUID"].equals(enrollment.partitionUuid, ignoreCase = true)
-            }
+            .filter { matchesEnrollment(it, enrollment) }
             .toList()
     }
     require(candidates.size == 1) { "Enrolled volume is unavailable or ambiguous" }
-    val mount = candidates.single()
+    return candidates.single()
+}
+
+private fun resolveEnrolledRoot(mount: Path, relative: Path): Path {
     val root = mount.resolve(relative)
     require(root == root.toRealPath() && Files.isDirectory(root, NOFOLLOW_LINKS) &&
         Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS) ==

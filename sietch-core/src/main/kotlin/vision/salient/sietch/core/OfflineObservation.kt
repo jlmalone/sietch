@@ -82,6 +82,8 @@ data class ObservationLimits(val seconds: Long, val entries: Long, val bytesHash
     }
 }
 
+class ObservationDeferred internal constructor(cause: IOException) : IOException(cause.message, cause)
+
 data class ObservationMetrics(val directories: Long, val entries: Long, val bytesHashed: Long, val elapsedMillis: Long)
 
 @Serializable
@@ -751,6 +753,7 @@ private fun <T : Any> observeRootResult(
                     runCatching { checkpoint.discardPartial() }
                     observation.value
                 } catch (failure: Exception) {
+                    val deferred = limits != null && failure is ObservationBudgetReached
                     try {
                         if (failure is TraversalChanged || failure is NoSuchFileException || failure is SerializationException) {
                             pendingFiles.discard()
@@ -758,10 +761,12 @@ private fun <T : Any> observeRootResult(
                         }
                         checkpoint.flush()
                         enumeration?.flush()
-                        replaceObservation(state.resolve("scan-failed"), Instant.now().toString())
+                        replaceObservation(state.resolve(if (deferred) "scan-deferred" else "scan-failed"), Instant.now().toString())
                     } catch (recordFailure: Exception) {
                         failure.addSuppressed(recordFailure)
+                        throw failure
                     }
+                    if (deferred && failure is IOException) throw ObservationDeferred(failure)
                     throw failure
                 } finally {
                     onMetrics(work.metrics())
