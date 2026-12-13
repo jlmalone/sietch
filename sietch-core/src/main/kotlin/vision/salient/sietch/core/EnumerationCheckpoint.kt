@@ -248,9 +248,16 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         if (!matches) throw TraversalChanged("Complete root evidence no longer matches the pending traversal")
     }
 
-    fun directoryPages(epoch: String): Sequence<List<PublicationDirectory>> = sequence {
+    fun directoryPages(epoch: String, afterPath: String? = null): Sequence<List<PublicationDirectory>> = sequence {
         requireCompleteRoot(epoch)
-        var after: String? = null
+        if (afterPath != null) {
+            val exists = connection.prepareStatement("SELECT 1 FROM traversal_directories WHERE path=? AND complete=1").use {
+                it.setString(1, afterPath)
+                it.executeQuery().use { rows -> rows.next() }
+            }
+            if (!exists) throw TraversalChanged("Saved directory validation boundary is missing")
+        }
+        var after = afterPath
         while (true) {
             val filter = if (after == null) "" else "WHERE path > ?"
             val page = connection.prepareStatement("""

@@ -40,10 +40,14 @@ import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.util.Timer
 import java.util.TimerTask
+import java.util.UUID
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import javax.xml.XMLConstants
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 @Serializable
 data class ObservedFile(
@@ -220,6 +224,7 @@ private data class PublicationEvidence(
     val rootPath: String, val device: String, val rootFileKey: String,
     val directories: List<PublicationDirectory> = emptyList(),
     val directoryEpoch: String? = null,
+    val apfsSnapshot: String? = null,
 ) {
     fun requireTraversal(checkpoint: EnumerationCheckpoint?) {
         val epoch = directoryEpoch ?: return
@@ -235,13 +240,25 @@ private data class PublicationEvidence(
         return root
     }
 
-    fun validate(resolveRoot: () -> Path, work: ObservationWork, checkpoint: EnumerationCheckpoint? = null) {
+    fun validate(
+        resolveRoot: () -> Path, work: ObservationWork, checkpoint: EnumerationCheckpoint? = null,
+        progress: Path? = null,
+    ) {
         val root = checkedRoot(resolveRoot)
-        val pages = if (directoryEpoch == null) {
+        val epoch = directoryEpoch
+        val snapshot = apfsSnapshot
+        val saved = if (progress != null && snapshot != null && epoch != null) {
+            if (mountedApfsSnapshot(root, work) != snapshot) throw TraversalChanged("APFS snapshot identity changed")
+            if (Files.isRegularFile(progress, NOFOLLOW_LINKS) && Files.size(progress) <= 16_384) {
+                readPublicationFile(progress, DirectoryValidationProgress.serializer(), work)
+                    .takeIf { it.epoch == epoch && it.snapshot == snapshot }
+            } else null
+        } else null
+        val pages = if (epoch == null) {
             if (directories.none { it.path.isEmpty() }) throw TraversalChanged("Root directory evidence is missing")
             directories.asSequence().chunked(512)
         } else {
-            checkpoint?.directoryPages(directoryEpoch)
+            checkpoint?.directoryPages(epoch, saved?.lastPath)
                 ?: throw TraversalChanged("Pending directory evidence is unavailable")
         }
         fun validateDirectory(directory: PublicationDirectory) {
@@ -275,6 +292,14 @@ private data class PublicationEvidence(
                     }
                     for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
                 }
+                if (progress != null && epoch != null && snapshot != null) {
+                    if (mountedApfsSnapshot(checkedRoot(resolveRoot), work) != snapshot) {
+                        throw TraversalChanged("APFS snapshot identity changed during directory validation")
+                    }
+                    replaceObservation(progress, Json.encodeToString(
+                        DirectoryValidationProgress.serializer(), DirectoryValidationProgress(epoch, snapshot, page.last().path),
+                    ))
+                }
             }
         } catch (_: TimeoutException) {
             throw ObservationBudgetReached("Directory validation time budget exhausted")
@@ -286,7 +311,10 @@ private data class PublicationEvidence(
         } finally {
             if (workersStarted) workers.shutdownNow()
         }
-        checkedRoot(resolveRoot)
+        val finalRoot = checkedRoot(resolveRoot)
+        if (snapshot != null && mountedApfsSnapshot(finalRoot, work) != snapshot) {
+            throw TraversalChanged("APFS snapshot identity changed")
+        }
         work.check()
     }
 }
@@ -318,6 +346,9 @@ private data class AssemblyCursor(
 private data class PublicationProgress(val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int)
 
 @Serializable
+private data class DirectoryValidationProgress(val epoch: String, val snapshot: String, val lastPath: String)
+
+@Serializable
 private data class PublicationFile(val path: String, val size: Long, val fingerprint: String)
 
 private class PublicationFiles(state: Path) {
@@ -325,12 +356,14 @@ private class PublicationFiles(state: Path) {
     val marker: Path = state.resolve("pending-publication.json")
     val fileIndex: Path = state.resolve("pending-file-evidence.bin")
     val progress: Path = state.resolve("pending-file-validation.json")
+    val directoryProgress: Path = state.resolve("pending-directory-validation.json")
     val assembly: Path = state.resolve("pending-catalog-assembly.json")
     val assemblyCursor: Path = state.resolve("pending-catalog-cursor.json")
 
     fun discard() {
         Files.deleteIfExists(marker)
         Files.deleteIfExists(progress)
+        Files.deleteIfExists(directoryProgress)
         Files.deleteIfExists(assembly)
         Files.deleteIfExists(assemblyCursor)
         Files.deleteIfExists(fileIndex)
@@ -612,7 +645,7 @@ private fun <T : Any> observeRootResult(
                     ).let { result ->
                         freshTraversal = !result.resumedTraversal
                         when {
-                            result.unchanged && freshTraversal -> {
+                            result.unchanged && freshTraversal && result.evidence.apfsSnapshot == null -> {
                                 result.evidence.validate(resolveRoot, work, enumeration)
                                 val summary = requireNotNull(base)
                                 PublicationResult(summary, resultOf(summary) { requireNotNull(previous) })
@@ -706,7 +739,7 @@ private fun <T : Any> resumePublication(
                 if (it.summary() != summary) throw IOException("Pending observation does not match its summary")
             }
         }
-        pending.evidence.validate(resolveRoot, work, enumeration)
+        pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
         if (pending.stagedIdentity != stagedIdentity(files.observation) ||
             pending.fileIndexIdentity != stagedIdentity(files.fileIndex) ||
@@ -746,8 +779,10 @@ private fun collectObservation(
     require(rootAttributes.isDirectory && rootAttributes.fileKey() != null)
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
+    val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
-    val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity"
+    val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
+        (snapshot?.let { "/apfs-$it" } ?: "")
     val epoch = enumeration?.beginTraversal(base, started.toString(), work::check)
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
@@ -846,6 +881,7 @@ private fun collectObservation(
         root.toString(), device.toString(), rootAttributes.fileKey().toString(),
         directories = if (epoch == null) directories.values.map { it.evidence } else emptyList(),
         directoryEpoch = epoch?.started,
+        apfsSnapshot = snapshot,
     )
 
     work.check()
@@ -867,6 +903,57 @@ private fun collectObservation(
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
+
+private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
+    if (!System.getProperty("os.name").startsWith("Mac")) return null
+    work.check()
+    val snapshot = try {
+        val store = Files.getFileStore(path)
+        val device = store.name()
+        if (!store.isReadOnly || store.type() != "apfs" || !device.matches(Regex("/dev/disk[0-9]+(?:s[0-9]+)*"))) return null
+        val process = ProcessBuilder("/usr/sbin/diskutil", "info", "-plist", device)
+            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val timer = Timer(true)
+        try {
+            timer.schedule(object : TimerTask() {
+                override fun run() { process.destroyForcibly() }
+            }, TimeUnit.NANOSECONDS.toMillis(work.remainingScanNanos()).coerceIn(1, 2_000))
+            val maximum = 64 * 1024
+            val bytes = process.inputStream.use { it.readNBytes(maximum + 1) }
+            if (bytes.size > maximum || !process.waitFor(100, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
+            val factory = DocumentBuilderFactory.newInstance().apply {
+                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+                setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+                setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+            }
+            val document = factory.newDocumentBuilder().parse(bytes.inputStream())
+            val dictionary = document.documentElement.getElementsByTagName("dict").item(0) as? Element ?: return null
+            val fields = dictionary.childNodes.let { nodes ->
+                (0 until nodes.length).mapNotNull { nodes.item(it) as? Element }
+            }
+            val values = fields.chunked(2).associate { (key, value) ->
+                if (key.tagName != "key") throw IOException("Invalid snapshot property list")
+                key.textContent to value
+            }
+            if (values["APFSSnapshot"]?.tagName != "true") return null
+            val uuid = values["APFSSnapshotUUID"]?.takeIf { it.tagName == "string" }?.textContent ?: return null
+            UUID.fromString(uuid).toString()
+        } finally {
+            timer.cancel()
+            if (process.isAlive) process.destroyForcibly()
+        }
+    } catch (failure: ObservationBudgetReached) {
+        throw failure
+    } catch (failure: InterruptedException) {
+        Thread.currentThread().interrupt()
+        throw IOException("Snapshot inspection interrupted", failure)
+    } catch (_: Exception) {
+        null
+    }
+    work.check()
+    return snapshot
+}
 
 private fun walkListed(
     root: Path, path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork,

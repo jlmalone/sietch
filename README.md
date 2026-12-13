@@ -72,6 +72,13 @@ and change checks. Final validation across cycles needs an immutable snapshot
 or a reliable change generation covering the enrolled tree.
 [Java DirectoryStream](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/DirectoryStream.html)
 [Darwin getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html)
+
+For an enrolled root on a mounted APFS snapshot, bounded scans can checkpoint
+final directory validation after each page. The mount must be read-only and
+`diskutil` must report the same snapshot UUID. A normal read-only volume does
+not qualify. Sietch uses an existing mount and does not create or mount snapshots.
+[APFS snapshots](https://support.apple.com/en-ca/guide/disk-utility/dskuf82354dc/mac)
+
 On bounded scans, native enumeration uses the remaining scan time. Manual
 scans without a cycle limit use a 20-second timeout per native listing.
 
