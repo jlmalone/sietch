@@ -423,7 +423,11 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     fun stage(file: ObservedFile, previous: ObservedFile?) {
         stageFile.setBytes(1, file.relativePath.toByteArray(Charsets.UTF_16BE))
         stageFile.setString(2, Json.encodeToString(ObservedFile.serializer(), file))
-        stageFile.setBoolean(3, file != previous)
+        stageFile.setInt(3, when {
+            previous == null -> 2
+            file != previous -> 1
+            else -> 0
+        })
         stageFile.executeUpdate()
         if (++pending >= 256) flush()
     }
@@ -495,7 +499,15 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun stagedFilesDiffer(): Boolean =
         connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT 1 FROM $workingTable WHERE differs=1 LIMIT 1").use { it.next() }
+            statement.executeQuery("SELECT 1 FROM $workingTable WHERE differs>0 LIMIT 1").use { it.next() }
+        }
+
+    fun stagedNewFileCount(): Long =
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT count(*) FROM $workingTable WHERE differs=2").use { rows ->
+                rows.next()
+                rows.getLong(1)
+            }
         }
 
     fun omittedPublishedPaths(identity: String?, check: () -> Unit): Sequence<String> = sequence {

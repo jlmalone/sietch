@@ -296,6 +296,7 @@ private data class PublicationEvidence(
     val fileBoundaryChecked: Boolean = false,
     val darwinHfsMountIdentity: String? = null,
     val requireVerityFiles: Boolean = false,
+    val countsNewExtPaths: Boolean = false,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
     val snapshotKind: ObservationSourceKind? get() = when {
@@ -1258,7 +1259,11 @@ private fun <T : Any> resumePublication(
             pending.evidence.requireSnapshot(root, work)
             if (!pending.unchanged && enumeration != null && Files.getFileStore(root).type() in setOf("ext2", "ext4")) {
                 validationPhase = "known file omission verification"
-                requireKnownFilesAccountedFor(root, pending, enumeration, work)
+                if (enumeration.hasPublishedRows(baseIdentity)) {
+                    val allPriorPathsPresent = pending.evidence.countsNewExtPaths &&
+                        summary.fileCount.toLong() - enumeration.stagedNewFileCount() == base?.fileCount?.toLong()
+                    if (!allPriorPathsPresent) requireKnownFilesAccountedFor(root, pending, enumeration, work)
+                }
             }
             validationPhase = "file metadata validation"
             validatePendingFiles(pending, files, root, work)
@@ -1331,6 +1336,7 @@ private fun collectObservation(
     val os = System.getProperty("os.name")
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
+    val countsNewExtPaths = filesystem in setOf("ext2", "ext4")
     val readOnlyLinuxPaging = os == "Linux" &&
         filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
@@ -1365,6 +1371,7 @@ private fun collectObservation(
     }
     val base = "v4/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
         (if (work.requireVerityFiles) "/verity-files" else "") +
+        (if (countsNewExtPaths) "/ext-add-count-v1" else "") +
         (snapshot?.let { "/apfs-$it" } ?: "") +
         (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
         (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
@@ -1494,6 +1501,7 @@ private fun collectObservation(
         darwinHfsMountIdentity = darwinMount.takeIf { filesystem == "hfs" },
         fileBoundaryChecked = true,
         requireVerityFiles = work.requireVerityFiles,
+        countsNewExtPaths = countsNewExtPaths,
     )
 
     work.check()
