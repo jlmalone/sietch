@@ -286,11 +286,12 @@ private data class PublicationEvidence(
                     .takeIf { it.epoch == epoch && it.snapshot == snapshot }
             } else null
         } else null
+        val pageSize = saved?.pageSize?.coerceIn(1, DIRECTORY_VALIDATION_PAGE_SIZE) ?: DIRECTORY_VALIDATION_PAGE_SIZE
         val pages = if (epoch == null) {
             if (directories.none { it.path.isEmpty() }) throw TraversalChanged("Root directory evidence is missing")
-            directories.asSequence().chunked(512)
+            directories.asSequence().chunked(pageSize)
         } else {
-            checkpoint?.directoryPages(epoch, saved?.lastPath)
+            checkpoint?.directoryPages(epoch, saved?.lastPath, pageSize)
                 ?: throw TraversalChanged("Pending directory evidence is unavailable")
         }
         fun validateDirectory(directory: PublicationDirectory) {
@@ -315,11 +316,31 @@ private data class PublicationEvidence(
                 }
             }
         }
+        var savedPage = false
+        var attemptingPage = false
+        fun saveProgress(path: String?, nextPageSize: Int) {
+            if (progress == null || epoch == null || snapshot == null) return
+            replaceObservation(progress, Json.encodeToString(
+                DirectoryValidationProgress.serializer(), DirectoryValidationProgress(epoch, snapshot, path, nextPageSize),
+            ))
+        }
+        fun deferValidation(failure: ObservationBudgetReached): Nothing {
+            if (attemptingPage && !savedPage && pageSize > 1) {
+                try {
+                    // Shrink the next attempt without claiming any additional checks.
+                    saveProgress(saved?.lastPath, pageSize / 2)
+                } catch (error: IOException) {
+                    failure.addSuppressed(error)
+                }
+            }
+            throw failure
+        }
         var workersStarted = false
         try {
             for (page in pages) {
                 work.check()
-                if (page.size < 128) {
+                attemptingPage = true
+                if (page.size < minOf(128, maxOf(16, pageSize))) {
                     page.forEach(::validateDirectory)
                 } else {
                     workersStarted = true
@@ -332,15 +353,19 @@ private data class PublicationEvidence(
                 }
                 if (progress != null && epoch != null && snapshot != null) {
                     requireSnapshot(checkedRoot(resolveRoot), work)
-                    replaceObservation(progress, Json.encodeToString(
-                        DirectoryValidationProgress.serializer(), DirectoryValidationProgress(epoch, snapshot, page.last().path),
-                    ))
+                    saveProgress(page.last().path, pageSize)
+                    savedPage = true
                 }
+                attemptingPage = false
             }
         } catch (_: TimeoutException) {
-            throw ObservationBudgetReached("Directory validation time budget exhausted")
+            deferValidation(ObservationBudgetReached("Directory validation time budget exhausted"))
         } catch (failure: ExecutionException) {
-            throw (failure.cause ?: failure)
+            val cause = failure.cause ?: failure
+            if (cause is ObservationBudgetReached) deferValidation(cause)
+            throw cause
+        } catch (failure: ObservationBudgetReached) {
+            deferValidation(failure)
         } catch (failure: InterruptedException) {
             Thread.currentThread().interrupt()
             throw IOException("Directory validation interrupted", failure)
@@ -386,7 +411,11 @@ private data class AssemblyCursor(
 private data class PublicationProgress(val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int)
 
 @Serializable
-private data class DirectoryValidationProgress(val epoch: String, val snapshot: String, val lastPath: String)
+private data class DirectoryValidationProgress(
+    val epoch: String, val snapshot: String, val lastPath: String?, val pageSize: Int = DIRECTORY_VALIDATION_PAGE_SIZE,
+)
+
+private const val DIRECTORY_VALIDATION_PAGE_SIZE = 512
 
 @Serializable
 private data class PublicationFile(val path: String, val size: Long, val fingerprint: String)

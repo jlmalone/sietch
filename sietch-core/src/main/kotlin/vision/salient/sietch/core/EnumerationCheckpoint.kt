@@ -301,7 +301,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         if (!matches) throw TraversalChanged("Complete root evidence no longer matches the pending traversal")
     }
 
-    fun directoryPages(epoch: String, afterPath: String? = null): Sequence<List<PublicationDirectory>> = sequence {
+    fun directoryPages(epoch: String, afterPath: String?, pageSize: Int): Sequence<List<PublicationDirectory>> = sequence {
         requireCompleteRoot(epoch)
         if (afterPath != null) {
             val exists = connection.prepareStatement("SELECT 1 FROM traversal_directories WHERE path=? AND complete=1").use {
@@ -315,9 +315,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             val filter = if (after == null) "" else "WHERE path > ?"
             val page = connection.prepareStatement("""
                 SELECT path, fingerprint, ignore_fingerprint, complete
-                FROM traversal_directories $filter ORDER BY path LIMIT 512
+                FROM traversal_directories $filter ORDER BY path LIMIT ?
             """.trimIndent()).use { statement ->
                 if (after != null) statement.setString(1, after)
+                statement.setInt(if (after == null) 1 else 2, pageSize)
                 statement.executeQuery().use { rows ->
                     buildList {
                         while (rows.next()) {
