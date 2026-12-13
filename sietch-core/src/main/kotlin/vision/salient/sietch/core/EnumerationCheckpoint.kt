@@ -397,13 +397,15 @@ internal class EnumerationCheckpoint(
             it.executeQuery().use { rows -> rows.next() }
         }
 
-    fun markListingPrefixStalled(path: String, native: Boolean, stalled: Boolean) {
+    fun markListingPrefixStalled(path: String, native: Boolean, stalled: Boolean): Boolean {
         val sql = if (stalled) "INSERT OR IGNORE INTO traversal_stalled_prefixes VALUES (?,?)"
             else "DELETE FROM traversal_stalled_prefixes WHERE path=? AND native=?"
-        connection.prepareStatement(sql).use {
+        return connection.prepareStatement(sql).use {
             it.setString(1, path)
             it.setInt(2, if (native) 1 else 0)
-            pending += it.executeUpdate()
+            val changed = it.executeUpdate()
+            pending += changed
+            changed != 0
         }
     }
 

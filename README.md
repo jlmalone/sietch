@@ -198,6 +198,11 @@ alone does not establish its terminal position.
 [Linux UDF directory iterator](https://github.com/torvalds/linux/blob/master/fs/udf/dir.c)
 [Linux ROMFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/romfs/super.c)
 
+Linux NFS also uses the fallback. Its kernel directory reader can return
+an empty result after the server loses a directory cookie. The saved seek
+position does not carry independent evidence of server-side completion.
+[Linux NFS directory reader](https://github.com/torvalds/linux/blob/v6.12/fs/nfs/dir.c#L1275)
+
 Read-only Linux HFS mounts with a unique mount ID support native listing
 checkpoints on x86-64 and arm64. The terminal cursor must equal the held
 directory's size, which the driver defines as the entry count plus the dot

@@ -2117,7 +2117,10 @@ private fun walkListed(
             throw failure.cause ?: failure
         } catch (failure: ObservationBudgetReached) {
             if (entries < replayEntries) {
-                state.markListingPrefixStalled(relative, nativeNames, stalled = true)
+                if (state.markListingPrefixStalled(relative, nativeNames, stalled = true)) {
+                    // Try a standalone capture once before repeating traversal from this stalled prefix.
+                    state.requestPriorityCapture(relative, identity, nativeNames)
+                }
                 throw ObservationBudgetReached(
                     "Directory replay reached the scan deadline after $entries of $replayEntries saved entries. " +
                         "The saved prefix and published catalog are retained.",
