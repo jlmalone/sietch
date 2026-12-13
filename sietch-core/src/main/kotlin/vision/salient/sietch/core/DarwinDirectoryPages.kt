@@ -24,10 +24,14 @@ internal class DarwinDirectoryPages private constructor(
             throw TraversalChanged("Unable to restore native directory position")
         }
         buffer.clear()
-        val count = readEntries.invokeInt(arrayOf(descriptor, buffer, buffer.size(), base))
-        if (count < 0 || count.toLong() > buffer.size()) throw IOException("Native directory page read failed")
-        if (count == 0) return null
+        val flagsOffset = buffer.size() - Int.SIZE_BYTES
+        val count = readEntries.invokeLong(arrayOf(descriptor, buffer, buffer.size(), base))
+        if (count < 0 || count > flagsOffset) throw IOException("Native directory page read failed")
         if (base.getLong(0) != offset) throw TraversalChanged("Native directory page started at an unexpected position")
+        if (count == 0L) {
+            if (buffer.getInt(flagsOffset) and 1 != 0) return null
+            throw IOException("Native directory returned no entries without confirming the end")
+        }
         val next = seek.invokeLong(arrayOf(descriptor, 0L, 1))
         if (next <= offset) throw TraversalChanged("Native directory position did not advance")
         val names = mutableListOf<String>()
