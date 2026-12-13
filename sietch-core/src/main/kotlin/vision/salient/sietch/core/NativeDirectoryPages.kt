@@ -197,6 +197,11 @@ internal fun darwinHasNoNestedMounts(root: Path): Boolean {
     }
 }
 
+internal data class BtrfsSnapshotRecord(
+    val uuid: String, val parentUuid: String, val treeId: Long, val generation: Long,
+    val creationTransaction: ULong, val received: Boolean,
+)
+
 internal class NativeDirectoryPages private constructor(
     private val backend: DirectoryPageBackend,
     private val descriptor: Int,
@@ -208,7 +213,7 @@ internal class NativeDirectoryPages private constructor(
     private val base = Memory(Long.SIZE_BYTES.toLong())
     private var ntfs3Started = false
 
-    fun btrfsSnapshotIdentity(): String? {
+    fun btrfsSnapshotIdentity(): BtrfsSnapshotRecord? {
         if (!backend.isBtrfs) return null
         val ioctl = try {
             NativeLibrary.getInstance(backend.library).getFunction("ioctl")
@@ -224,9 +229,11 @@ internal class NativeDirectoryPages private constructor(
             val uuid = info.getByteArray(296, 16)
             val parent = info.getByteArray(312, 16)
             if (uuid.all { it == 0.toByte() } || parent.all { it == 0.toByte() }) return null
-            return listOf(
-                HexFormat.of().formatHex(uuid), info.getLong(0), info.getLong(280), info.getLong(344),
-            ).joinToString("/")
+            val hex = HexFormat.of()
+            return BtrfsSnapshotRecord(
+                hex.formatHex(uuid), hex.formatHex(parent), info.getLong(0), info.getLong(280),
+                info.getLong(352).toULong(), info.getByteArray(328, 16).any { it != 0.toByte() },
+            )
         }
     }
 

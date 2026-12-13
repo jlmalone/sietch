@@ -161,6 +161,15 @@ with a different UUID under the same root ID.
 If a Btrfs snapshot represents a nested subvolume with an empty stub,
 Sietch preserves the current catalog. An explicitly ignored subtree remains
 outside the scan.
+
+For recurring observation, use a new `rootId` with
+`btrfsSnapshotSourceUuid` instead of `btrfsSnapshotUuid`. Give Sietch an
+already mounted, locally created read-only snapshot of that source. Keep
+the snapshot mounted during its maintenance cycles. Set `relativeRoot` to
+`.` to observe the full snapshot. The enrollment accepts
+the same snapshot on retry or a snapshot with a newer creation transaction.
+It preserves the previous catalog until the selected snapshot validates.
+Sietch does not create or rotate snapshots.
 [Btrfs subvolumes and snapshots](https://btrfs.readthedocs.io/en/latest/Subvolumes.html)
 
 For `sietch observe` on Linux, set `volumeUuid` and `partitionUuid` to the UUID

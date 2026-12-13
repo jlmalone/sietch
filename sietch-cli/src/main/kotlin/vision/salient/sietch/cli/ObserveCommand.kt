@@ -12,6 +12,9 @@ import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.ObservationDeferred
 import vision.salient.sietch.core.matchesMountedApfsSnapshot
 import vision.salient.sietch.core.mountedLinuxBtrfsSnapshotIdentity
+import vision.salient.sietch.core.BtrfsSeriesSnapshot
+import vision.salient.sietch.core.mountedLinuxBtrfsSeriesSnapshot
+import java.nio.channels.FileChannel
 import vision.salient.sietch.core.observeRootSummary
 import vision.salient.sietch.core.mountedLinuxZfsSnapshotIdentity
 import java.nio.file.Files
@@ -20,6 +23,9 @@ import java.nio.file.FileSystemException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.UUID
@@ -37,6 +43,7 @@ private data class Enrollment(
     val mountRoot: String = "/",
     val snapshotUuid: String? = null,
     val btrfsSnapshotUuid: String? = null,
+    val btrfsSnapshotSourceUuid: String? = null,
     val zfsSnapshot: String? = null,
     val zfsSnapshotGuid: String? = null,
 )
@@ -82,6 +89,12 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             }
             UUID.fromString(uuid)
         }
+        val btrfsSourceUuid = enrollment.btrfsSnapshotSourceUuid?.let { uuid ->
+            require(linux && zfsSource == null && btrfsUuid == null && enrollment.mountPath != null && isCanonicalUuid(uuid)) {
+                "A Btrfs snapshot series requires its source UUID and mounted path on Linux"
+            }
+            UUID.fromString(uuid)
+        }
         val zfsMount = if (zfsSource == null) {
             require(zfsGuid == null) { "A ZFS snapshot GUID requires its snapshot name" }
             null
@@ -109,8 +122,10 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             UUID.fromString(enrollment.partitionUuid)
         }
         val relative = Path.of(enrollment.relativeRoot)
-        require(zfsMount != null || !relative.isAbsolute && relative.toString().isNotEmpty() &&
+        val fullBtrfsSnapshot = enrollment.relativeRoot == "." && (btrfsUuid != null || btrfsSourceUuid != null)
+        require(zfsMount != null || fullBtrfsSnapshot || !relative.isAbsolute && relative.toString().isNotEmpty() &&
             relative.none { it.toString() in listOf(".", "..") })
+        val enrolledRelative = if (fullBtrfsSnapshot) Path.of("") else relative
         val state = file.parent.toRealPath().resolve(enrollment.rootId)
         val mounted = if (linux && zfsMount == null) linuxMount(enrollment) else null
         val mount = zfsMount ?: mounted?.target ?: findEnrolledMount(enrollment)
@@ -122,10 +137,15 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             }
             identity
         } else null
-        val initialRoot = zfsMount ?: resolveEnrolledRoot(mount, relative)
+        val initialRoot = zfsMount ?: resolveEnrolledRoot(mount, enrolledRelative)
         val btrfsIdentity = btrfsUuid?.let {
             requireNotNull(mountedLinuxBtrfsSnapshotIdentity(initialRoot, it)) {
                 "Enrolled read-only Btrfs snapshot is unavailable or does not match its UUID"
+            }
+        }
+        val seriesSnapshot = btrfsSourceUuid?.let {
+            requireNotNull(mountedLinuxBtrfsSeriesSnapshot(initialRoot, it)) {
+                "Mounted Btrfs snapshot does not belong to the enrolled source subvolume"
             }
         }
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
@@ -133,7 +153,9 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         }
         bindSnapshotEnrollment(state, enrollment.snapshotUuid)
         bindSnapshotEnrollment(state, btrfsUuid?.toString(), "btrfs-snapshot-enrollment")
+        bindSnapshotEnrollment(state, btrfsSourceUuid?.toString(), "btrfs-series-enrollment")
         bindSnapshotEnrollment(state, zfsGuid, "zfs-snapshot-enrollment")
+        seriesSnapshot?.let { selectBtrfsSeriesSnapshot(state, it) }
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
             ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
@@ -151,11 +173,16 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             require(if (mounted == null) matchesEnrollment(mount, enrollment) else linuxMount(enrollment) == mounted) {
                 "Enrolled volume changed during scan"
             }
-            val root = resolveEnrolledRoot(mount, relative)
+            val root = resolveEnrolledRoot(mount, enrolledRelative)
             if (btrfsUuid != null) {
                 require(mountedLinuxBtrfsSnapshotIdentity(root, btrfsUuid) == btrfsIdentity) {
                     "Enrolled Btrfs snapshot changed during scan"
                 }
+            }
+            if (btrfsSourceUuid != null) {
+                require(mountedLinuxBtrfsSeriesSnapshot(root, btrfsSourceUuid) == seriesSnapshot &&
+                    readBtrfsSeriesHead(state) == requireNotNull(seriesSnapshot).selection
+                ) { "The selected Btrfs snapshot changed during the scan" }
             }
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
             root
@@ -165,6 +192,39 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
 }
 
 private data class LinuxMount(val id: Long, val target: Path, val deviceNumber: String)
+
+private data class BtrfsSeriesHead(val uuid: String, val transaction: ULong)
+private val BtrfsSeriesSnapshot.selection get() = BtrfsSeriesHead(uuid, creationTransaction)
+
+private fun readBtrfsSeriesHead(state: Path): BtrfsSeriesHead? {
+    val head = state.resolve("btrfs-series-head")
+    if (Files.notExists(head, NOFOLLOW_LINKS)) return null
+    val value = Files.newInputStream(head, NOFOLLOW_LINKS).use { it.readNBytes(64).decodeToString() }
+    val fields = value.split(' ')
+    require(fields.size == 2 && fields[0].matches(Regex("[a-f0-9]{32}"))) { "Invalid Btrfs series head" }
+    return BtrfsSeriesHead(fields[0], fields[1].toULong())
+}
+
+private fun selectBtrfsSeriesSnapshot(state: Path, snapshot: BtrfsSeriesSnapshot) {
+    FileChannel.open(state.resolve("btrfs-series.lock"), CREATE, WRITE, NOFOLLOW_LINKS).use { channel ->
+        val lock = channel.tryLock() ?: error("A Btrfs snapshot selection is in progress")
+        lock.use {
+            val current = readBtrfsSeriesHead(state)
+            if (current == snapshot.selection) return
+            require(current == null || snapshot.creationTransaction > current.transaction) {
+                "Select a newer Btrfs snapshot from the enrolled source subvolume"
+            }
+            val temporary = Files.createTempFile(state, "btrfs-series-", ".tmp")
+            try {
+                Files.writeString(temporary, "${snapshot.uuid} ${snapshot.creationTransaction}")
+                FileChannel.open(temporary, WRITE).use { it.force(true) }
+                Files.move(temporary, state.resolve("btrfs-series-head"), ATOMIC_MOVE, REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temporary)
+            }
+        }
+    }
+}
 
 private fun isCanonicalUuid(value: String): Boolean =
     runCatching { UUID.fromString(value).toString().equals(value, ignoreCase = true) }.getOrDefault(false)

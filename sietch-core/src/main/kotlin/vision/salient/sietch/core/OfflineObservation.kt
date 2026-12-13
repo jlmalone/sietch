@@ -292,7 +292,7 @@ private data class PublicationEvidence(
 
     fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
-            btrfsSnapshot != null && (mountScope == null || mountedBtrfsSnapshot(path, mountScope, work) != btrfsSnapshot) ||
+            btrfsSnapshot != null && (mountScope == null || mountedBtrfsSnapshot(path, mountScope, work)?.identity != btrfsSnapshot) ||
             zfsSnapshot != null && (mountScope == null || mountedZfsSnapshot(path, mountScope, work) != zfsSnapshot)
         ) throw TraversalChanged("Snapshot identity or generation changed")
     }
@@ -1187,7 +1187,7 @@ private fun collectObservation(
     } else null
     val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
     val btrfsSnapshot = if (filesystem == "btrfs" && detectedScope != null && store?.isReadOnly == true) {
-        mountedBtrfsSnapshot(root, detectedScope, work)
+        mountedBtrfsSnapshot(root, detectedScope, work)?.identity
     } else null
     val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null || btrfsSnapshot != null }
     val hashCacheScope = mountScope ?: darwinMount?.let { "darwin-$filesystem/$it" }
@@ -1387,11 +1387,27 @@ private fun linuxMountScope(path: Path): String? {
 fun mountedLinuxBtrfsSnapshotIdentity(path: Path, expectedUuid: UUID): String? {
     val scope = linuxMountScope(path) ?: return null
     val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
-    val identity = mountedBtrfsSnapshot(path, scope, work) ?: return null
-    return identity.takeIf { it.substringBefore('/') == expectedUuid.toString().replace("-", "") }
+    val selected = mountedBtrfsSnapshot(path, scope, work) ?: return null
+    return selected.identity.takeIf { selected.record.uuid == expectedUuid.toString().replace("-", "") }
 }
 
-private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: ObservationWork): String? {
+data class BtrfsSeriesSnapshot(val identity: String, val uuid: String, val creationTransaction: ULong)
+
+/** Accept only locally created snapshots of the enrolled source subvolume. */
+fun mountedLinuxBtrfsSeriesSnapshot(path: Path, sourceUuid: UUID): BtrfsSeriesSnapshot? {
+    val scope = linuxMountScope(path) ?: return null
+    val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
+    val selected = mountedBtrfsSnapshot(path, scope, work) ?: return null
+    val record = selected.record
+    if (record.received || record.creationTransaction == 0uL ||
+        record.parentUuid != sourceUuid.toString().replace("-", "")
+    ) return null
+    return BtrfsSeriesSnapshot(selected.identity, record.uuid, record.creationTransaction)
+}
+
+private data class MountedBtrfsSnapshot(val record: BtrfsSnapshotRecord, val identity: String)
+
+private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: ObservationWork): MountedBtrfsSnapshot? {
     if (System.getProperty("os.name") != "Linux") return null
     work.check()
     val identity = try {
@@ -1412,7 +1428,8 @@ private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: Observati
         if (linuxMountScope(path) != mountScope) return null
         val currentStore = Files.getFileStore(path)
         if (currentStore.type() != "btrfs" || !currentStore.isReadOnly) return null
-        "$snapshot/$mountScope/stub-check-v1"
+        val snapshotIdentity = "${snapshot.uuid}/${snapshot.parentUuid}/${snapshot.treeId}/${snapshot.generation}/${snapshot.creationTransaction}"
+        MountedBtrfsSnapshot(snapshot, "$snapshotIdentity/$mountScope/stub-check-v1")
     } catch (_: IOException) {
         null
     } catch (_: IllegalArgumentException) {
