@@ -65,6 +65,13 @@ together when the spool fills. Completed child subtrees remain reusable.
 When replaying an uncached listing, Sietch reuses file rows already staged
 in the same traversal. Those rows go through pending publication validation.
 An uncached directory still needs a complete enumeration before publication.
+Java's directory stream has no durable position and does not specify entry
+order. A persisted entry count therefore cannot safely skip names on reopen.
+A filesystem-specific cursor would need verified reopen semantics, identity
+and change checks. Final validation across cycles needs an immutable snapshot
+or a reliable change generation covering the enrolled tree.
+[Java DirectoryStream](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/nio/file/DirectoryStream.html)
+[Darwin getdirentries](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getdirentries.2.html)
 On bounded scans, native enumeration uses the remaining scan time. Manual
 scans without a cycle limit use a 20-second timeout per native listing.
 

@@ -221,6 +221,11 @@ private data class PublicationEvidence(
     val directories: List<PublicationDirectory> = emptyList(),
     val directoryEpoch: String? = null,
 ) {
+    fun requireTraversal(checkpoint: EnumerationCheckpoint?) {
+        val epoch = directoryEpoch ?: return
+        (checkpoint ?: throw TraversalChanged("Pending directory evidence is unavailable")).requireCompleteRoot(epoch)
+    }
+
     fun checkedRoot(resolveRoot: () -> Path): Path {
         val root = resolveRoot()
         if (root.toString() != rootPath ||
@@ -342,6 +347,7 @@ private fun assemblyFileKey(path: Path): String {
 }
 
 private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpoint: EnumerationCheckpoint, work: ObservationWork) {
+    seed.evidence.requireTraversal(checkpoint)
     val start = if (Files.isRegularFile(files.assemblyCursor, NOFOLLOW_LINKS)) {
         readPublicationFile(files.assemblyCursor, AssemblyCursor.serializer(), work)
     } else {
@@ -693,6 +699,7 @@ private fun <T : Any> resumePublication(
             summary.fileCount < 0 || (pending.unchanged && summary != base)
         ) throw IOException("Pending observation no longer matches its enrolled root")
         val root = pending.evidence.checkedRoot(resolveRoot)
+        pending.evidence.requireTraversal(enumeration)
         if (!filesFresh) validatePendingFiles(pending, files, root, work)
         val value = resultOf(summary) {
             readPublicationFile(files.observation, RootObservation.serializer(), work).also {

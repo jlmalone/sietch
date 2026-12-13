@@ -235,12 +235,21 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         return stagedFileExists.executeQuery().use { it.next() }
     }
 
-    fun directoryPages(epoch: String): Sequence<List<PublicationDirectory>> = sequence {
-        val matches = connection.prepareStatement("SELECT 1 FROM traversal_epoch WHERE id=1 AND started=?").use {
+    fun requireCompleteRoot(epoch: String) {
+        val matches = connection.prepareStatement("""
+            SELECT 1 FROM traversal_epoch
+            WHERE id=1 AND started=? AND EXISTS (
+                SELECT 1 FROM traversal_directories WHERE path='' AND complete=1
+            )
+        """.trimIndent()).use {
             it.setString(1, epoch)
             it.executeQuery().use { rows -> rows.next() }
         }
-        if (!matches) throw TraversalChanged("Directory evidence no longer matches the pending traversal")
+        if (!matches) throw TraversalChanged("Complete root evidence no longer matches the pending traversal")
+    }
+
+    fun directoryPages(epoch: String): Sequence<List<PublicationDirectory>> = sequence {
+        requireCompleteRoot(epoch)
         var after: String? = null
         while (true) {
             val filter = if (after == null) "" else "WHERE path > ?"
