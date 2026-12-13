@@ -177,8 +177,13 @@ within one cycle.
 Read-only Linux NILFS2 mounts with a unique mount ID can resume native
 directory paging on x86-64 and arm64. Sietch probes the previous kernel
 page and replays the read before accepting a page-aligned offset. Final
-publication validation still runs within one cycle.
+publication validation can span cycles when the live mount reports an
+explicit read-only snapshot checkpoint. To pin one, set `nilfsCheckpoint`
+to its decimal string, `relativeRoot` to `.`, `mountRoot` to `/`, and
+provide the absolute mount path and existing volume and partition IDs.
+Use a new root ID for a different checkpoint.
 [Linux NILFS2 directory iterator](https://github.com/torvalds/linux/blob/master/fs/nilfs2/dir.c)
+[NILFS2 snapshot mount options](https://docs.kernel.org/filesystems/nilfs2.html#mount-options)
 
 Linux tmpfs roots on x86-64 or arm64 use the same mount and boot
 binding. A saved directory position is reusable when the cursor

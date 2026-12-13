@@ -10,7 +10,7 @@ import java.time.Instant
 import java.time.format.DateTimeParseException
 
 @Serializable
-enum class ObservationSourceKind { APFS_SNAPSHOT, BTRFS_SNAPSHOT, ZFS_SNAPSHOT }
+enum class ObservationSourceKind { APFS_SNAPSHOT, BTRFS_SNAPSHOT, ZFS_SNAPSHOT, NILFS2_SNAPSHOT }
 
 data class PublishedObservationValidation(
     val validatedAt: Instant, val snapshotKind: ObservationSourceKind?, val verityFiles: Boolean = false,

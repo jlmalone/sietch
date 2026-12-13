@@ -18,6 +18,7 @@ import vision.salient.sietch.core.mountedLinuxBtrfsSeriesSnapshot
 import java.nio.channels.FileChannel
 import vision.salient.sietch.core.observeRootSummary
 import vision.salient.sietch.core.mountedLinuxZfsSnapshotIdentity
+import vision.salient.sietch.core.mountedLinuxNilfsSnapshotIdentity
 import vision.salient.sietch.core.findMountedApfsSnapshot
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
@@ -51,6 +52,7 @@ private data class Enrollment(
     val zfsSnapshotGuid: String? = null,
     val zfsDatasetGuid: String? = null,
     val requireVerityFiles: Boolean = false,
+    val nilfsCheckpoint: String? = null,
 )
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
@@ -112,6 +114,14 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             }
             UUID.fromString(uuid)
         }
+        val nilfsCheckpoint = enrollment.nilfsCheckpoint?.let { value ->
+            val checkpoint = value.toULongOrNull()
+            require(linux && checkpoint != null && checkpoint != 0uL && checkpoint.toString() == value &&
+                enrollment.mountPath != null && enrollment.mountRoot == "/" && enrollment.relativeRoot == "." &&
+                zfsSource == null && btrfsUuid == null && btrfsSourceUuid == null && !enrollment.requireVerityFiles
+            ) { "A NILFS2 snapshot enrollment requires a decimal checkpoint number and the full mounted root" }
+            checkpoint
+        }
         val zfsMount = if (zfsSource == null) {
             require(zfsGuid == null) { "A ZFS snapshot GUID requires its snapshot name" }
             null
@@ -140,13 +150,16 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         }
         val relative = Path.of(enrollment.relativeRoot)
         val fullSnapshot = enrollment.relativeRoot == "." &&
-            (btrfsUuid != null || btrfsSourceUuid != null || enrollment.snapshotUuid != null)
+            (btrfsUuid != null || btrfsSourceUuid != null || enrollment.snapshotUuid != null || nilfsCheckpoint != null)
         require(zfsMount != null || fullSnapshot || !relative.isAbsolute && relative.toString().isNotEmpty() &&
             relative.none { it.toString() in listOf(".", "..") })
         val enrolledRelative = if (fullSnapshot) Path.of("") else relative
         val state = file.parent.toRealPath().resolve(enrollment.rootId)
         val mounted = if (linux && zfsMount == null) linuxMount(enrollment) else null
         val mount = zfsMount ?: mounted?.target ?: findEnrolledMount(enrollment)
+        val nilfsIdentity = nilfsCheckpoint?.let {
+            requireNotNull(mountedLinuxNilfsSnapshotIdentity(mount, it)) { "Enrolled NILFS2 snapshot is unavailable" }
+        }
         val zfsIdentity = if (zfsMount != null) {
             val source = requireNotNull(zfsSource)
             val identity = requireNotNull(mountedLinuxZfsSnapshotIdentity(mount, source)) { "Enrolled ZFS snapshot is unavailable" }
@@ -191,6 +204,9 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         bindSnapshotEnrollment(state, btrfsSourceUuid?.toString(), "btrfs-series-enrollment")
         bindSnapshotEnrollment(state, zfsGuid.takeIf { zfsDatasetGuid == null }, "zfs-snapshot-enrollment")
         bindSnapshotEnrollment(state, zfsDatasetGuid, "zfs-series-enrollment")
+        bindSnapshotEnrollment(state, nilfsCheckpoint?.let {
+            "${enrollment.volumeUuid.lowercase()}/${enrollment.partitionUuid.lowercase()}/$it"
+        }, "nilfs2-snapshot-enrollment")
         seriesSnapshot?.let { selectSnapshotSeriesHead(state, "btrfs-series", it.selection) }
         zfsHead?.let { selectSnapshotSeriesHead(state, "zfs-series", it) }
         apfsHead?.let { selectSnapshotSeriesHead(state, "apfs-series", it) }
@@ -219,6 +235,11 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                 "Enrolled volume changed during scan"
             }
             val root = resolveEnrolledRoot(mount, enrolledRelative)
+            if (nilfsCheckpoint != null) {
+                require(mountedLinuxNilfsSnapshotIdentity(root, nilfsCheckpoint) == nilfsIdentity) {
+                    "Enrolled NILFS2 snapshot changed during scan"
+                }
+            }
             if (apfsHead != null) {
                 require(readSnapshotSeriesHead(state, "apfs-series") == apfsHead) {
                     "The selected APFS snapshot changed during the scan"

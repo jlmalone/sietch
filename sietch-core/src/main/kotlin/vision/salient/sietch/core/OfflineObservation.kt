@@ -306,16 +306,18 @@ private data class PublicationEvidence(
     val requireVerityFiles: Boolean = false,
     val countsNewExtPaths: Boolean = false,
     val sealedDescriptorChecked: Boolean = false,
+    val nilfsSnapshot: String? = null,
 ) {
     fun hasCurrentFileBoundary(work: ObservationWork): Boolean =
         fileBoundaryChecked && requireVerityFiles == work.requireVerityFiles &&
             (!requireVerityFiles || sealedDescriptorChecked)
 
-    val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
+    val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot ?: nilfsSnapshot
     val snapshotKind: ObservationSourceKind? get() = when {
         apfsSnapshot != null -> ObservationSourceKind.APFS_SNAPSHOT
         btrfsSnapshot != null -> ObservationSourceKind.BTRFS_SNAPSHOT
         zfsSnapshot != null -> ObservationSourceKind.ZFS_SNAPSHOT
+        nilfsSnapshot != null -> ObservationSourceKind.NILFS2_SNAPSHOT
         else -> null
     }
     val hashCacheScope: String? get() = mountScope?.let { scopedHashIdentity(it, requireVerityFiles) }
@@ -326,7 +328,8 @@ private data class PublicationEvidence(
     fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
             btrfsSnapshot != null && (mountScope == null || mountedBtrfsSnapshot(path, mountScope, work)?.identity != btrfsSnapshot) ||
-            zfsSnapshot != null && (mountScope == null || mountedZfsSnapshot(path, mountScope, work) != zfsSnapshot)
+            zfsSnapshot != null && (mountScope == null || mountedZfsSnapshot(path, mountScope, work) != zfsSnapshot) ||
+            nilfsSnapshot != null && (mountScope == null || mountedNilfsSnapshot(path, mountScope, work) != nilfsSnapshot)
         ) throw TraversalChanged("Snapshot identity or generation changed")
     }
 
@@ -1374,6 +1377,9 @@ private fun collectObservation(
         linuxMountScope(root)
     } else null
     val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
+    val nilfsSnapshot = if (filesystem == "nilfs2" && detectedScope != null) {
+        mountedNilfsSnapshot(root, detectedScope, work)
+    } else null
     val btrfsSnapshot = if (filesystem == "btrfs" && detectedScope != null && store?.isReadOnly == true) {
         mountedBtrfsSnapshot(root, detectedScope, work)?.identity
     } else null
@@ -1400,6 +1406,7 @@ private fun collectObservation(
         (snapshot?.let { "/apfs-$it" } ?: "") +
         (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
         (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
+        (nilfsSnapshot?.let { "/nilfs2-$it" } ?: "") +
         when (pageBackend) {
             DirectoryPageBackend.DARWIN_APFS -> "/darwin-pages"
             DirectoryPageBackend.DARWIN_NTFS_READ_ONLY -> "/darwin-ntfs-read-only"
@@ -1528,6 +1535,7 @@ private fun collectObservation(
         requireVerityFiles = work.requireVerityFiles,
         countsNewExtPaths = countsNewExtPaths,
         sealedDescriptorChecked = work.requireVerityFiles,
+        nilfsSnapshot = nilfsSnapshot,
     )
 
     work.check()
@@ -1642,7 +1650,21 @@ private fun mountedBtrfsSnapshot(path: Path, mountScope: String, work: Observati
     return identity
 }
 
-private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork): String? {
+private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork): String? =
+    linuxReadOnlySnapshotSource(path, scope, work, "zfs") { source, _ ->
+        source.takeIf { it.matches(Regex("[^@]+@[^@]+")) }
+    }?.let { "visible-v1/$scope/$it" }
+
+private fun mountedNilfsSnapshot(path: Path, scope: String, work: ObservationWork): String? =
+    linuxReadOnlySnapshotSource(path, scope, work, "nilfs2") { _, options ->
+        options.split(',').filter { it.startsWith("cp=") }.singleOrNull()
+            ?.removePrefix("cp=")?.toULongOrNull()?.takeIf { it != 0uL }?.toString()
+    }?.let { "nilfs2-v1/$scope/$it" }
+
+private fun linuxReadOnlySnapshotSource(
+    path: Path, scope: String, work: ObservationWork, filesystemType: String,
+    snapshotSource: (source: String, options: String) -> String?,
+): String? {
     work.check()
     val maximum = 512 * 1024
     val source = try {
@@ -1663,10 +1685,11 @@ private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork)
             if (mount != root) return null
             val filesystem = halves.getOrNull(1)?.split(' ', limit = 3) ?: return null
             val name = filesystem.getOrNull(1) ?: return null
+            val options = filesystem.getOrNull(2) ?: return null
             if (snapshot != null || fields[3] != "/" || fields.getOrNull(5)?.split(',')?.contains("ro") != true ||
-                filesystem[0] != "zfs" || !name.matches(Regex("[^@]+@[^@]+"))
+                filesystem[0] != filesystemType
             ) return null
-            snapshot = name
+            snapshot = snapshotSource(name, options) ?: return null
         }
         snapshot?.takeIf { linuxMountInfoId(path)?.toString() == mountInfoId && linuxMountScope(path) == scope }
     } catch (_: IOException) {
@@ -1675,7 +1698,13 @@ private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork)
         null
     }
     work.check()
-    return source?.let { "visible-v1/$scope/$it" }
+    return source
+}
+
+fun mountedLinuxNilfsSnapshotIdentity(path: Path, checkpoint: ULong): String? {
+    val scope = linuxMountScope(path) ?: return null
+    val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
+    return mountedNilfsSnapshot(path, scope, work)?.takeIf { it == "nilfs2-v1/$scope/$checkpoint" }
 }
 
 /** Identify the particular mounted instance of an enrolled ZFS snapshot without mounting it. */
