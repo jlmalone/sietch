@@ -84,9 +84,11 @@ private fun RootObservation.summary(fileCount: Int = files.size) =
 data class ObservationLimits(
     val seconds: Long, val entries: Long, val bytesHashed: Long, val requireVerityFiles: Boolean = false,
     val maxListingSpoolBytes: Long = DEFAULT_LISTING_SPOOL_BYTES,
+    val resumeSealedFiles: Boolean = false,
 ) {
     init {
         require(seconds in 1..3600 && entries > 0 && bytesHashed >= 0)
+        require(!requireVerityFiles || !resumeSealedFiles)
         require(maxListingSpoolBytes in DEFAULT_LISTING_SPOOL_BYTES..512L * 1024 * 1024) {
             "Directory listing spool allowance must be between 64 MiB and 512 MiB"
         }
@@ -199,9 +201,11 @@ private class ObservationBudgetReached(
 ) : IOException(message, cause)
 private class StagedFilesChanged : IOException("Staged catalog files changed before publication")
 private class StagedCatalogRebuild : IOException("The completed traversal is saved for catalog assembly in the next cycle")
+private class SealedValidationScopeUnavailable(message: String) : IOException(message)
 
 private class ObservationWork(private val limits: ObservationLimits?, val state: Path) {
     val requireVerityFiles: Boolean get() = limits?.requireVerityFiles == true
+    val resumeSealedFiles: Boolean get() = limits?.resumeSealedFiles == true
     private val started = System.nanoTime()
     private var directories = 0L
     private var entries = 0L
@@ -416,7 +420,7 @@ private data class PublicationEvidence(
         return root
     }
 
-    fun validateFile(root: Path, file: PublicationFile, work: ObservationWork) {
+    fun validateFile(root: Path, file: PublicationFile, work: ObservationWork): Boolean {
         work.check()
         val path = publicationPath(root, file.path)
         requireApfsAttachment(path)
@@ -433,7 +437,7 @@ private data class PublicationEvidence(
                 throw DirectoryEvidenceChanged(parent)
             }
             if (scoped.fingerprint != file.fingerprint || scoped.size != file.size) throw FileEvidenceChanged(file.path)
-            return
+            return scoped.verity
         }
         val indicators = try {
             changeIndicators(path)
@@ -446,6 +450,7 @@ private data class PublicationEvidence(
         if (indicators.fingerprint != file.fingerprint || indicators.size != file.size) {
             throw FileEvidenceChanged(file.path)
         }
+        return false
     }
 
     fun validateDirectories(
@@ -632,6 +637,7 @@ private data class AssemblyCursor(
 @Serializable
 private data class PublicationProgress(
     val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int, val nextBatchSize: Int = 32,
+    val mutableIndexIdentity: String? = null, val mutableFiles: Int = 0,
 )
 
 @Serializable
@@ -655,6 +661,7 @@ private class PublicationFiles(state: Path) {
     val marker: Path = state.resolve("pending-publication.json")
     val fileIndex: Path = state.resolve("pending-file-evidence.bin")
     val progress: Path = state.resolve("pending-file-validation.json")
+    val mutableIndex: Path = state.resolve("pending-mutable-file-offsets.bin")
     val directoryProgress: Path = state.resolve("pending-directory-validation.json")
     val omissionProgress: Path = state.resolve("pending-omission-validation.json")
     val commit: Path = state.resolve("pending-publication-commit.json")
@@ -664,6 +671,7 @@ private class PublicationFiles(state: Path) {
     fun discard() {
         Files.deleteIfExists(marker)
         Files.deleteIfExists(progress)
+        Files.deleteIfExists(mutableIndex)
         Files.deleteIfExists(directoryProgress)
         Files.deleteIfExists(omissionProgress)
         Files.deleteIfExists(assembly)
@@ -676,6 +684,7 @@ private class PublicationFiles(state: Path) {
     fun discardStagedOutput() {
         Files.deleteIfExists(assemblyCursor)
         Files.deleteIfExists(progress)
+        Files.deleteIfExists(mutableIndex)
         Files.deleteIfExists(directoryProgress)
         Files.deleteIfExists(omissionProgress)
         Files.deleteIfExists(fileIndex)
@@ -824,113 +833,181 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
     }
 }
 
+private fun DataInputStream.readPublicationFileRecord(remaining: Long): Pair<PublicationFile, Int> {
+    if (remaining < Int.SIZE_BYTES) throw IOException("Invalid pending observation file record")
+    val encodedLength = readInt()
+    if (encodedLength == 0 || encodedLength !in -MAX_PUBLICATION_FILE_RECORD..MAX_PUBLICATION_FILE_RECORD) {
+        throw IOException("Invalid pending observation file record")
+    }
+    val length = kotlin.math.abs(encodedLength)
+    if (remaining < Int.SIZE_BYTES + length) throw IOException("Invalid pending observation file record")
+    return decodePublicationFileRecord(ByteArray(length).also { readFully(it) }, binary = encodedLength < 0) to
+        (Int.SIZE_BYTES + length)
+}
+
 private fun validatePendingFiles(pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork) {
     val fileCount = pending.summary.fileCount
     if (fileCount < 0 || pending.fileIndexIdentity != stagedIdentity(files.fileIndex)) {
         throw IOException("Pending observation file index changed")
     }
-    val resumable = pending.evidence.snapshotIdentity != null || pending.evidence.requireVerityFiles
+    val mixed = work.resumeSealedFiles && pending.evidence.snapshotIdentity == null
+    if (mixed || (pending.evidence.requireVerityFiles && pending.evidence.snapshotIdentity == null)) {
+        requireSealedValidationScope(root, pending.evidence.mountScope, work)
+    }
+    val resumable = mixed || pending.evidence.snapshotIdentity != null || pending.evidence.requireVerityFiles
     val start = if (resumable && Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
         readValidationProgress(files.progress, PublicationProgress.serializer(), work)
-            ?.takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
+            ?.takeIf {
+                it.fileIndexIdentity == pending.fileIndexIdentity &&
+                    (if (mixed) it.mutableIndexIdentity != null && it.mutableFiles in 0..it.checkedFiles &&
+                        Files.isRegularFile(files.mutableIndex, NOFOLLOW_LINKS) &&
+                        stagedIdentity(files.mutableIndex) == it.mutableIndexIdentity &&
+                        Files.size(files.mutableIndex) == it.mutableFiles.toLong() * Long.SIZE_BYTES
+                    else it.mutableIndexIdentity == null)
+            }
     } else null
-    val beginning = PublicationProgress(pending.fileIndexIdentity, 0, 0)
+    if (mixed && start == null) replaceObservation(files.mutableIndex, "")
+    val beginning = PublicationProgress(pending.fileIndexIdentity, 0, 0,
+        mutableIndexIdentity = if (mixed) stagedIdentity(files.mutableIndex) else null)
     var cursor = start ?: beginning
     var persisted = start
-    fun persist() {
-        if (!resumable) return
-        replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
-        persisted = cursor
-    }
-    val workerCount = 4
-    val batchSize = 128
-    val workers = if (fileCount >= batchSize) Executors.newFixedThreadPool(workerCount) { task ->
-        Thread(task, "sietch-file-validation").apply {
-            isDaemon = true
-            priority = Thread.MIN_PRIORITY
+    val offsets = if (mixed) FileChannel.open(files.mutableIndex, READ, WRITE, NOFOLLOW_LINKS) else null
+    offsets.use {
+        fun persist() {
+            if (!resumable) return
+            if (offsets != null) {
+                offsets.force(true)
+                cursor = cursor.copy(mutableIndexIdentity = stagedIdentity(files.mutableIndex))
+            }
+            replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
+            persisted = cursor
         }
-    } else null
-    var activeBatch = 0
-    val changedFiles = ConcurrentLinkedQueue<String>()
-    fun defer(failure: ObservationBudgetReached): Nothing {
-        val changed = changedFiles.toList()
-        if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed).apply { addSuppressed(failure) }
-        if (resumable && activeBatch > 1) cursor = cursor.copy(nextBatchSize = activeBatch / 2)
-        if (cursor != persisted) {
-            try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
+        val workerCount = 4
+        val batchSize = 128
+        val workers = if (fileCount >= batchSize) Executors.newFixedThreadPool(workerCount) { task ->
+            Thread(task, "sietch-file-validation").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }
+        } else null
+        var activeBatch = 0
+        val changedFiles = ConcurrentLinkedQueue<String>()
+        fun defer(failure: ObservationBudgetReached): Nothing {
+            val changed = changedFiles.toList()
+            if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed).apply { addSuppressed(failure) }
+            if (resumable && activeBatch > 1) cursor = cursor.copy(nextBatchSize = activeBatch / 2)
+            if (cursor != persisted) {
+                try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
+            }
+            throw ObservationBudgetReached(
+                "${failure.message}. Fully checked ${cursor.checkedFiles} of $fileCount files",
+                failure,
+            )
         }
-        throw ObservationBudgetReached(
-            "${failure.message}. Fully checked ${cursor.checkedFiles} of $fileCount files",
-            failure,
-        )
-    }
-    try {
-        FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
-            val size = channel.size()
-            if ((size == 0L) != (fileCount == 0)) throw IOException("Pending observation file index size does not match its summary")
-            if (cursor.offset !in 0..size || cursor.checkedFiles !in 0..fileCount ||
-                (cursor.offset == 0L) != (cursor.checkedFiles == 0) ||
-                (cursor.offset == size) != (cursor.checkedFiles == fileCount)
-            ) cursor = beginning
-            channel.position(cursor.offset)
-            DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
-                while (cursor.checkedFiles < fileCount) {
-                    val maximum = if (workers == null) 1 else if (resumable) cursor.nextBatchSize.coerceIn(1, 32) else batchSize
-                    val available = minOf(maximum, fileCount - cursor.checkedFiles)
-                    val count = if (resumable) work.entryAllowance(available) else available
-                    if (count == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
-                    activeBatch = count
-                    var offset = cursor.offset
-                    val batch = List(count) {
-                        work.entry(directory = false, charge = resumable)
-                        val encodedLength = input.readInt()
-                        if (encodedLength == 0 || encodedLength !in -MAX_PUBLICATION_FILE_RECORD..MAX_PUBLICATION_FILE_RECORD) {
-                            throw IOException("Invalid pending observation file record")
-                        }
-                        val length = kotlin.math.abs(encodedLength)
-                        if (size - offset < Int.SIZE_BYTES + length) {
-                            throw IOException("Invalid pending observation file record")
-                        }
-                        val bytes = ByteArray(length)
-                        input.readFully(bytes)
-                        offset += Int.SIZE_BYTES + length
-                        decodePublicationFileRecord(bytes, binary = encodedLength < 0)
-                    }
-                    if (workers == null || count == 1) {
-                        pending.evidence.validateFile(root, batch.single(), work)
-                    } else {
-                        validateBatch(workers, workerCount, count, work) { index ->
-                            try {
-                                pending.evidence.validateFile(root, batch[index], work)
-                            } catch (changed: FileEvidenceChanged) {
-                                changedFiles.add(changed.relativeFile)
-                            }
-                        }
-                        val changed = changedFiles.toList()
-                        if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
-                    }
-                    cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
-                    activeBatch = 0
-                    if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
+        try {
+            FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
+                val size = channel.size()
+                if ((size == 0L) != (fileCount == 0)) throw IOException("Pending observation file index size does not match its summary")
+                if (cursor.offset !in 0..size || cursor.checkedFiles !in 0..fileCount ||
+                    (cursor.offset == 0L) != (cursor.checkedFiles == 0) ||
+                    (cursor.offset == size) != (cursor.checkedFiles == fileCount)
+                ) cursor = beginning
+                if (offsets != null) {
+                    offsets.truncate(cursor.mutableFiles.toLong() * Long.SIZE_BYTES)
+                    offsets.position(offsets.size())
                 }
-                if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
+                channel.position(cursor.offset)
+                DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
+                    while (cursor.checkedFiles < fileCount) {
+                        val maximum = if (workers == null) 1 else if (resumable) cursor.nextBatchSize.coerceIn(1, 32) else batchSize
+                        val available = minOf(maximum, fileCount - cursor.checkedFiles)
+                        val count = if (resumable) work.entryAllowance(available) else available
+                        if (count == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
+                        activeBatch = count
+                        var offset = cursor.offset
+                        val batch = List(count) {
+                            work.entry(directory = false, charge = resumable)
+                            val (record, length) = input.readPublicationFileRecord(size - offset)
+                            val recordOffset = offset
+                            offset += length
+                            record to recordOffset
+                        }
+                        val sealed = BooleanArray(count)
+                        if (workers == null || count == 1) {
+                            sealed[0] = pending.evidence.validateFile(root, batch.single().first, work)
+                        } else {
+                            validateBatch(workers, workerCount, count, work) { index ->
+                                try {
+                                    sealed[index] = pending.evidence.validateFile(root, batch[index].first, work)
+                                } catch (changed: FileEvidenceChanged) {
+                                    changedFiles.add(changed.relativeFile)
+                                }
+                            }
+                            val changed = changedFiles.toList()
+                            if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
+                        }
+                        if (offsets != null) {
+                            val unsealed = ByteBuffer.allocate(count * Long.SIZE_BYTES)
+                            for (index in batch.indices) if (!sealed[index]) unsealed.putLong(batch[index].second)
+                            val mutableFiles = unsealed.position() / Long.SIZE_BYTES
+                            unsealed.flip()
+                            while (unsealed.hasRemaining()) offsets.write(unsealed)
+                            cursor = cursor.copy(mutableFiles = cursor.mutableFiles + mutableFiles)
+                        }
+                        cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
+                        activeBatch = 0
+                        if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
+                    }
+                    if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
+                }
+            }
+        } catch (_: TimeoutException) {
+            defer(ObservationBudgetReached("File validation time budget exhausted", timeLimited = true))
+        } catch (failure: ExecutionException) {
+            val cause = failure.cause ?: failure
+            if (cause is ObservationBudgetReached) defer(cause)
+            throw cause
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("File validation interrupted", failure)
+        } catch (failure: ObservationBudgetReached) {
+            defer(failure)
+        } finally {
+            workers?.shutdownNow()
+        }
+        if (cursor != persisted) persist()
+        if (offsets != null) {
+            if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
+            revalidateMutableFiles(pending, files, root, work, offsets, cursor.mutableFiles)
+            if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
+        }
+    }
+}
+
+private fun revalidateMutableFiles(
+    pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork,
+    offsets: FileChannel, mutableFiles: Int,
+) {
+    if (mutableFiles == 0) return
+    offsets.position(0)
+    val positions = DataInputStream(Channels.newInputStream(offsets).buffered(64 * 1024))
+    FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
+        val size = channel.size()
+        DataInputStream(Channels.newInputStream(channel)).use { records ->
+            var previous = -1L
+            withLinuxStatxBatch {
+                repeat(mutableFiles) {
+                    work.check()
+                    val position = positions.readLong()
+                    if (position <= previous || position >= size) throw IOException("Invalid mutable file checkpoint")
+                    channel.position(position)
+                    val (record) = records.readPublicationFileRecord(size - position)
+                    pending.evidence.validateFile(root, record, work)
+                    previous = position
+                }
             }
         }
-    } catch (_: TimeoutException) {
-        defer(ObservationBudgetReached("File validation time budget exhausted", timeLimited = true))
-    } catch (failure: ExecutionException) {
-        val cause = failure.cause ?: failure
-        if (cause is ObservationBudgetReached) defer(cause)
-        throw cause
-    } catch (failure: InterruptedException) {
-        Thread.currentThread().interrupt()
-        throw IOException("File validation interrupted", failure)
-    } catch (failure: ObservationBudgetReached) {
-        defer(failure)
-    } finally {
-        workers?.shutdownNow()
     }
-    if (cursor != persisted) persist()
 }
 
 private fun publicationPath(root: Path, relative: String): Path {
@@ -1467,6 +1544,7 @@ private fun <T : Any> resumePublication(
         } catch (failure: ObservationBudgetReached) {
             val recovery = when {
                 pending.evidence.requireVerityFiles -> "Sealed file checks are preserved and live directory checks restart next cycle"
+                work.resumeSealedFiles && mutable -> "Sealed file checks are preserved and live checks restart next cycle"
                 mutable -> "The staged catalog is preserved and the live checks restart next cycle"
                 else -> "The staged catalog and last confirmed snapshot checks are preserved"
             }
@@ -1483,7 +1561,11 @@ private fun <T : Any> resumePublication(
             replaceObservation(files.commit, Json.encodeToString(PublicationCommit.serializer(), receipt))
         }
         // The receipt can block on storage while the enrolled root is remounted.
-        pending.evidence.requireSnapshot(pending.evidence.checkedRoot(resolveRoot), work)
+        val activationRoot = pending.evidence.checkedRoot(resolveRoot)
+        pending.evidence.requireSnapshot(activationRoot, work)
+        if ((work.resumeSealedFiles || pending.evidence.requireVerityFiles) && pending.evidence.snapshotIdentity == null) {
+            requireSealedValidationScope(activationRoot, pending.evidence.mountScope, work)
+        }
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
         if (baseIdentity != liveBaseIdentity) throw IOException("Published base observation was replaced")
         checkStagedFiles(pending)
@@ -1491,6 +1573,8 @@ private fun <T : Any> resumePublication(
             summary, value, pending.evidence.hashCacheScope, pending.evidence.snapshotKind, verityFiles,
         )
     } catch (failure: ObservationBudgetReached) {
+        throw failure
+    } catch (failure: SealedValidationScopeUnavailable) {
         throw failure
     } catch (failure: Exception) {
         if (Thread.currentThread().isInterrupted) throw failure
@@ -1539,7 +1623,7 @@ private fun collectObservation(
         filesystem in setOf("ext2", "hfs", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs", "cramfs", "qnx4", "nilfs2")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
-    if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
+    if ((work.requireVerityFiles || work.resumeSealedFiles) && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
         throw IOException("Sealed file validation requires a supported Linux fs-verity filesystem")
     }
     val requiresMountScope = work.requireVerityFiles || os == "Linux" && filesystem in setOf("exfat", "f2fs", "tmpfs", "xfs") ||
@@ -1556,7 +1640,9 @@ private fun collectObservation(
         mountedBtrfsSnapshot(root, detectedScope, work)?.identity
     } else null
     val mountScope = detectedScope.takeIf { requiresMountScope || optionalMountScope || zfsSnapshot != null }
-    if (work.requireVerityFiles && mountScope == null) throw IOException("Sealed file validation requires a unique Linux mount ID")
+    if ((work.requireVerityFiles || work.resumeSealedFiles) && mountScope == null) {
+        throw IOException("Sealed file validation requires a unique Linux mount ID")
+    }
     val hashCacheScope = mountScope?.let { scopedHashIdentity(it, work.requireVerityFiles) }
         ?: darwinMount?.let { "darwin-$filesystem/$it" }
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "") +
@@ -1769,6 +1855,25 @@ private fun requireNoBtrfsSnapshotStub(path: Path) {
     // their place. That stub cannot establish that previously indexed files disappeared.
     val inode = Files.getAttribute(path, "unix:ino", NOFOLLOW_LINKS) as Number
     if (inode.toLong() == 2L) throw TraversalChanged("Btrfs snapshot omits an enrolled nested subvolume")
+}
+
+private fun requireSealedValidationScope(root: Path, scope: String?, work: ObservationWork) {
+    work.check()
+    if (scope == null || !linuxDescriptorHashingAvailable() || linuxMountScope(root) != scope ||
+        Files.getFileStore(root).type() !in setOf("ext4", "f2fs", "btrfs")
+    ) throw SealedValidationScopeUnavailable("Sealed-file validation requires a supported Linux mount")
+    // A nested bind mount can replace a file without modifying its parent directory.
+    val bytes = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { it.readNBytes(512 * 1024 + 1) }
+    if (bytes.isEmpty() || bytes.size > 512 * 1024) throw SealedValidationScopeUnavailable("Cannot establish the mount topology")
+    val mountPath = root.toRealPath().toString()
+        .replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+    val descendants = mountPath.trimEnd('/') + "/"
+    val nested = bytes.decodeToString(throwOnInvalidSequence = true).lineSequence().filter(String::isNotEmpty).any { line ->
+        val mount = line.split(' ', limit = 6).getOrNull(4) ?: throw SealedValidationScopeUnavailable("Invalid Linux mount topology")
+        mount != mountPath && mount.startsWith(descendants)
+    }
+    if (nested || linuxMountScope(root) != scope) throw SealedValidationScopeUnavailable("Nested or replaced mount prevents sealed-file validation")
+    work.check()
 }
 
 private fun linuxMountScope(path: Path): String? {

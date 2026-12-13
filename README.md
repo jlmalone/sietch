@@ -260,6 +260,14 @@ An included file without fs-verity prevents publication. Sietch does
 not enable fs-verity or substitute its digest for the catalog SHA-256.
 [Linux fs-verity documentation](https://docs.kernel.org/filesystems/fsverity.html)
 
+For a mix of sealed and writable files on these Linux filesystems, set
+`"resumeSealedFiles": true` instead. Sietch checkpoints file validation
+and records the writable file positions in a private index. Before replacing
+the catalog it rechecks every writable file and all live directories and
+ignore rules. A unique mount ID and a readable mount table with no nested
+mounts are required. The writable subset and directory checks must still
+fit within one cycle.
+
 Sietch can also resume final validation on Linux when the enrolled root is the
 root of a dedicated read-only ZFS snapshot mount, the kernel supplies a unique
 mount ID, and no nested mounts are present. A reboot or remount invalidates
