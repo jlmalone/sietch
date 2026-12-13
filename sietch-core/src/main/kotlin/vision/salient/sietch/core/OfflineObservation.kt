@@ -659,6 +659,12 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         work.check()
         val path = publicationPath(root, file.path)
         val mountScope = pending.evidence.mountScope
+        if (mountScope != null) {
+            val scoped = linuxScopedRegularFile(path)
+            if (scoped != null && scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
+                scoped.device.toString() == pending.evidence.device && scoped.fingerprint == file.fingerprint && scoped.size == file.size
+            ) return
+        }
         if (!matchesScopedMount(path, mountScope)) {
             throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
         }
