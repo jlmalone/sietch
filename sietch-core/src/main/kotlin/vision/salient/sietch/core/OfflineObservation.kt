@@ -1380,6 +1380,8 @@ private fun <T : Any> resumePublication(
             )
             replaceObservation(files.commit, Json.encodeToString(PublicationCommit.serializer(), receipt))
         }
+        // The receipt can block on storage while the enrolled root is remounted.
+        pending.evidence.requireSnapshot(pending.evidence.checkedRoot(resolveRoot), work)
         pending.unchanged to PublicationResult(
             summary, value, pending.evidence.hashCacheScope, pending.evidence.snapshotKind, verityFiles,
         )
