@@ -656,7 +656,7 @@ private const val DIRECTORY_VALIDATION_PAGE_SIZE = 512
 @Serializable
 private data class PublicationFile(val path: String, val size: Long, val fingerprint: String)
 
-private data class FileValidationRecord(val file: PublicationFile, val offset: Long, val reusedSeal: Boolean)
+private data class FileValidationRecord(val file: PublicationFile, val offset: Long)
 
 private class PublicationFiles(state: Path) {
     val observation: Path = state.resolve("pending-observation.json")
@@ -959,23 +959,28 @@ private fun validatePendingFiles(
                         if (available == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
                         activeBatch = available
                         var offset = cursor.offset
-                        val batch = buildList {
-                            repeat(available) {
-                                work.check()
-                                val (record, length) = input.readPublicationFileRecord(size - offset)
-                                val reused = sealScope != null && sealEpoch != null && checkpoint?.hasSealedFileProof(
-                                    record.path, record.fingerprint, record.size, sealScope, sealEpoch,
-                                ) == true
-                                val charge = resumable && !reused
-                                if (charge && work.entryAllowance(1) == 0) return@buildList
-                                work.entry(directory = false, charge = charge)
-                                add(FileValidationRecord(record, offset, reused))
-                                offset += length
-                            }
+                        val records = List(available) {
+                            work.check()
+                            val (record, length) = input.readPublicationFileRecord(size - offset)
+                            FileValidationRecord(record, offset).also { offset += length }
                         }
-                        if (batch.isEmpty()) throw ObservationBudgetReached("Scan entry budget exhausted")
-                        activeBatch = batch.size
-                        val sealed = BooleanArray(batch.size) { batch[it].reusedSeal }
+                        val proofs = if (sealScope != null && sealEpoch != null && checkpoint != null) {
+                            checkpoint.sealedFileProofs(records.map { it.file.path }, sealScope, sealEpoch)
+                        } else emptyMap()
+                        val reused = BooleanArray(records.size)
+                        var admitted = 0
+                        for ((index, row) in records.withIndex()) {
+                            val proof = proofs[row.file.path]
+                            reused[index] = proof != null && proof.fingerprint == row.file.fingerprint && proof.size == row.file.size
+                            val charge = resumable && !reused[index]
+                            if (charge && work.entryAllowance(1) == 0) break
+                            work.entry(directory = false, charge = charge)
+                            admitted++
+                        }
+                        if (admitted == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
+                        val batch = records.subList(0, admitted)
+                        activeBatch = admitted
+                        val sealed = if (admitted == records.size) reused else reused.copyOf(admitted)
                         validate(batch.map { it.file }, sealed, saveSeals = true)
                         if (offsets != null) {
                             val unsealed = ByteBuffer.allocate(batch.size * Long.SIZE_BYTES)
@@ -985,7 +990,8 @@ private fun validatePendingFiles(
                             while (unsealed.hasRemaining()) offsets.write(unsealed)
                             cursor = cursor.copy(mutableFiles = cursor.mutableFiles + mutableFiles)
                         }
-                        cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + batch.size)
+                        val nextOffset = if (admitted == records.size) offset else records[admitted].offset
+                        cursor = cursor.copy(offset = nextOffset, checkedFiles = cursor.checkedFiles + admitted)
                         activeBatch = 0
                         if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
                         if (batch.size < available) throw ObservationBudgetReached("Scan entry budget exhausted")

@@ -439,18 +439,24 @@ internal class EnumerationCheckpoint(
         "traversal_sealed_files", "traversal_sealed_proofs", workingTable,
     )
 
-    private val sealedLookup = connection.prepareStatement("""
-        SELECT 1 FROM traversal_sealed_proofs WHERE path=? AND fingerprint=? AND size=? AND mount_scope=? AND epoch=?
-    """.trimIndent())
     private val sealedInsert = connection.prepareStatement("INSERT OR REPLACE INTO traversal_sealed_proofs VALUES (?,?,?,?,?)")
 
-    fun hasSealedFileProof(path: String, fingerprint: String, size: Long, scope: String, epoch: String): Boolean {
-        sealedLookup.setString(1, path)
-        sealedLookup.setString(2, fingerprint)
-        sealedLookup.setLong(3, size)
-        sealedLookup.setString(4, scope)
-        sealedLookup.setString(5, epoch)
-        return sealedLookup.executeQuery().use { it.next() }
+    data class SealedFileProof(val fingerprint: String, val size: Long)
+
+    fun sealedFileProofs(paths: List<String>, scope: String, epoch: String): Map<String, SealedFileProof> {
+        require(paths.size in 1..32)
+        val parameters = paths.joinToString(",") { "?" }
+        return connection.prepareStatement("""
+            SELECT path, fingerprint, size FROM traversal_sealed_proofs
+            WHERE mount_scope=? AND epoch=? AND path IN ($parameters)
+        """.trimIndent()).use { statement ->
+            statement.setString(1, scope)
+            statement.setString(2, epoch)
+            paths.forEachIndexed { index, path -> statement.setString(index + 3, path) }
+            statement.executeQuery().use { rows ->
+                buildMap { while (rows.next()) put(rows.getString(1), SealedFileProof(rows.getString(2), rows.getLong(3))) }
+            }
+        }
     }
 
     fun recordSealedFileProof(path: String, fingerprint: String, size: Long, scope: String, epoch: String) {
