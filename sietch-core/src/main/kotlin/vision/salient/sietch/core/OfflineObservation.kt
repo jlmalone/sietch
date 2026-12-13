@@ -340,13 +340,19 @@ private data class PublicationEvidence(
         work.check()
         val path = publicationPath(root, file.path)
         requireApfsAttachment(path)
+        val parent = file.path.substringBeforeLast('/', "")
         if (mountScope != null) {
             val scoped = linuxScopedMetadata(path)
-            if (scoped != null && scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
-                scoped.device.toString() == device && scoped.fingerprint == file.fingerprint && scoped.size == file.size
-            ) return
+            if (scoped != null) {
+                if (scoped.mountId.toString() != mountScope.substringAfterLast('/') || scoped.device.toString() != device) {
+                    throw DirectoryEvidenceChanged(parent)
+                }
+                if (scoped.fingerprint != file.fingerprint || scoped.size != file.size) {
+                    throw FileEvidenceChanged(file.path)
+                }
+                return
+            }
         }
-        val parent = file.path.substringBeforeLast('/', "")
         if (!matchesScopedMount(path, mountScope)) throw DirectoryEvidenceChanged(parent)
         val indicators = try {
             changeIndicators(path, regularOnly = true)
@@ -390,9 +396,13 @@ private data class PublicationEvidence(
                 requireApfsAttachment(path)
                 if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(path)
                 val scoped = if (mountScope != null) linuxScopedMetadata(path, directory = true) else null
-                val matched = scoped != null && scoped.mountId.toString() == mountScope?.substringAfterLast('/') &&
-                    scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
-                if (!matched && (!matchesScopedMount(path, mountScope) || changeIndicators(path).fingerprint != directory.fingerprint)) {
+                val matched = if (scoped != null) {
+                    scoped.mountId.toString() == mountScope?.substringAfterLast('/') &&
+                        scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
+                } else {
+                    matchesScopedMount(path, mountScope) && changeIndicators(path).fingerprint == directory.fingerprint
+                }
+                if (!matched) {
                     throw DirectoryEvidenceChanged(directory.path)
                 }
                 val ignoreFile = path.resolve(".sietchignore")
@@ -825,8 +835,11 @@ private fun publicationPath(root: Path, relative: String): Path {
 }
 
 private fun ignoreIndicators(path: Path): ChangeIndicators? {
-    if (Files.notExists(path, NOFOLLOW_LINKS)) return null
-    val indicators = changeIndicators(path, regularOnly = true)
+    val indicators = try {
+        changeIndicators(path, regularOnly = true)
+    } catch (_: NoSuchFileException) {
+        return null
+    }
     if (indicators.size > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
     return indicators
 }
