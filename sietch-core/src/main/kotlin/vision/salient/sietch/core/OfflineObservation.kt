@@ -656,6 +656,8 @@ private const val DIRECTORY_VALIDATION_PAGE_SIZE = 512
 @Serializable
 private data class PublicationFile(val path: String, val size: Long, val fingerprint: String)
 
+private data class FileValidationRecord(val file: PublicationFile, val offset: Long, val reusedSeal: Boolean)
+
 private class PublicationFiles(state: Path) {
     val observation: Path = state.resolve("pending-observation.json")
     val marker: Path = state.resolve("pending-publication.json")
@@ -895,15 +897,9 @@ private fun validatePendingFiles(
         } else null
         var activeBatch = 0
         val changedFiles = ConcurrentLinkedQueue<String>()
-        fun validate(records: List<PublicationFile>, reuseSealed: Boolean = false): BooleanArray {
-            val sealed = BooleanArray(records.size)
-            val scope = pending.evidence.mountScope?.takeIf { mixed && reuseSealed }
-            val remaining = records.indices.filter { index ->
-                val file = records[index]
-                val known = scope != null && checkpoint?.hasSealedFileProof(file.path, file.fingerprint, file.size, scope) == true
-                sealed[index] = known
-                !known
-            }
+        val sealScope = pending.evidence.mountScope?.takeIf { mixed }
+        fun validate(records: List<PublicationFile>, sealed: BooleanArray = BooleanArray(records.size), saveSeals: Boolean = false) {
+            val remaining = records.indices.filterNot { sealed[it] }
             if (workers == null || remaining.size <= 1) {
                 withLinuxStatxBatch {
                     for (index in remaining) sealed[index] = pending.evidence.validateFile(root, records[index], work)
@@ -920,15 +916,14 @@ private fun validatePendingFiles(
                 val changed = changedFiles.toList()
                 if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
             }
-            if (scope != null && checkpoint != null) {
+            if (saveSeals && sealScope != null && checkpoint != null) {
                 for (index in remaining) {
                     if (sealed[index]) {
                         val file = records[index]
-                        checkpoint.recordSealedFileProof(file.path, file.fingerprint, file.size, scope)
+                        checkpoint.recordSealedFileProof(file.path, file.fingerprint, file.size, sealScope)
                     }
                 }
             }
-            return sealed
         }
         fun defer(failure: ObservationBudgetReached): Nothing {
             val changed = changedFiles.toList()
@@ -958,30 +953,40 @@ private fun validatePendingFiles(
                 DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
                     while (cursor.checkedFiles < fileCount) {
                         val maximum = if (workers == null) 1 else if (resumable) cursor.nextBatchSize.coerceIn(1, 32) else batchSize
-                        val available = minOf(maximum, fileCount - cursor.checkedFiles)
-                        val count = if (resumable) work.entryAllowance(available) else available
-                        if (count == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
-                        activeBatch = count
+                        val pageSize = minOf(maximum, fileCount - cursor.checkedFiles)
+                        val available = if (resumable && sealScope == null) work.entryAllowance(pageSize) else pageSize
+                        if (available == 0) throw ObservationBudgetReached("Scan entry budget exhausted")
+                        activeBatch = available
                         var offset = cursor.offset
-                        val batch = List(count) {
-                            work.entry(directory = false, charge = resumable)
-                            val (record, length) = input.readPublicationFileRecord(size - offset)
-                            val recordOffset = offset
-                            offset += length
-                            record to recordOffset
+                        val batch = buildList {
+                            repeat(available) {
+                                work.check()
+                                val (record, length) = input.readPublicationFileRecord(size - offset)
+                                val reused = sealScope != null &&
+                                    checkpoint?.hasSealedFileProof(record.path, record.fingerprint, record.size, sealScope) == true
+                                val charge = resumable && !reused
+                                if (charge && work.entryAllowance(1) == 0) return@buildList
+                                work.entry(directory = false, charge = charge)
+                                add(FileValidationRecord(record, offset, reused))
+                                offset += length
+                            }
                         }
-                        val sealed = validate(batch.map { it.first }, reuseSealed = true)
+                        if (batch.isEmpty()) throw ObservationBudgetReached("Scan entry budget exhausted")
+                        activeBatch = batch.size
+                        val sealed = BooleanArray(batch.size) { batch[it].reusedSeal }
+                        validate(batch.map { it.file }, sealed, saveSeals = true)
                         if (offsets != null) {
-                            val unsealed = ByteBuffer.allocate(count * Long.SIZE_BYTES)
-                            for (index in batch.indices) if (!sealed[index]) unsealed.putLong(batch[index].second)
+                            val unsealed = ByteBuffer.allocate(batch.size * Long.SIZE_BYTES)
+                            for (index in batch.indices) if (!sealed[index]) unsealed.putLong(batch[index].offset)
                             val mutableFiles = unsealed.position() / Long.SIZE_BYTES
                             unsealed.flip()
                             while (unsealed.hasRemaining()) offsets.write(unsealed)
                             cursor = cursor.copy(mutableFiles = cursor.mutableFiles + mutableFiles)
                         }
-                        cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + count)
+                        cursor = cursor.copy(offset = offset, checkedFiles = cursor.checkedFiles + batch.size)
                         activeBatch = 0
                         if (resumable && cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
+                        if (batch.size < available) throw ObservationBudgetReached("Scan entry budget exhausted")
                     }
                     if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
                 }
