@@ -97,7 +97,9 @@ data class ObservationLimits(
     }
 }
 
-class ObservationDeferred internal constructor(cause: IOException) : IOException(cause.message, cause)
+class ObservationDeferred internal constructor(cause: IOException) : IOException(cause.message, cause) {
+    val timeLimited: Boolean = (cause as? ObservationBudgetReached)?.timeLimited == true
+}
 
 data class ObservationMetrics(val directories: Long, val entries: Long, val bytesHashed: Long, val elapsedMillis: Long)
 
@@ -191,7 +193,10 @@ private class ObservationCheckpoint(private val path: Path) {
     }
 }
 
-private class ObservationBudgetReached(message: String, cause: IOException? = null) : IOException(message, cause)
+private class ObservationBudgetReached(
+    message: String, cause: IOException? = null,
+    val timeLimited: Boolean = (cause as? ObservationBudgetReached)?.timeLimited == true,
+) : IOException(message, cause)
 private class StagedFilesChanged : IOException("Staged catalog files changed before publication")
 private class StagedCatalogRebuild : IOException("The completed traversal is saved for catalog assembly in the next cycle")
 
@@ -231,7 +236,7 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     fun check() {
         if (Thread.currentThread().isInterrupted) throw IOException("Scan interrupted")
         if (limits != null && System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(limits.seconds)) {
-            throw ObservationBudgetReached("Scan time budget exhausted")
+            throw ObservationBudgetReached("Scan time budget exhausted", timeLimited = true)
         }
     }
 
@@ -564,7 +569,7 @@ private data class PublicationEvidence(
                 activePageSize = 0
             }
         } catch (_: TimeoutException) {
-            deferValidation(ObservationBudgetReached("Directory validation time budget exhausted"))
+            deferValidation(ObservationBudgetReached("Directory validation time budget exhausted", timeLimited = true))
         } catch (failure: ExecutionException) {
             val cause = failure.cause ?: failure
             if (cause is ObservationBudgetReached) deferValidation(cause)
@@ -905,7 +910,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             }
         }
     } catch (_: TimeoutException) {
-        defer(ObservationBudgetReached("File validation time budget exhausted"))
+        defer(ObservationBudgetReached("File validation time budget exhausted", timeLimited = true))
     } catch (failure: ExecutionException) {
         val cause = failure.cause ?: failure
         if (cause is ObservationBudgetReached) defer(cause)
@@ -2602,7 +2607,7 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
             .redirectError(ProcessBuilder.Redirect.DISCARD).start()
         try {
             if (!process.waitFor(work.nativeListingMillis(), TimeUnit.MILLISECONDS)) {
-                throw ObservationBudgetReached("Priority directory capture timed out")
+                throw ObservationBudgetReached("Priority directory capture timed out", timeLimited = true)
             }
             work.check()
             if (process.exitValue() != 0) return false
@@ -2776,7 +2781,8 @@ private fun <T> withNativeListing(path: Path, work: ObservationWork, linuxFind: 
             process.inputStream.use(read)
         } catch (failure: IOException) {
             if (timedOut.get() && failure !is TraversalChanged) {
-                throw ObservationBudgetReached("Native directory enumeration timed out").apply { addSuppressed(failure) }
+                throw ObservationBudgetReached("Native directory enumeration timed out", timeLimited = true)
+                    .apply { addSuppressed(failure) }
             }
             throw failure
         }
@@ -2784,7 +2790,7 @@ private fun <T> withNativeListing(path: Path, work: ObservationWork, linuxFind: 
         if (!process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
             process.exitValue() != 0
         ) {
-            if (timedOut.get()) throw ObservationBudgetReached("Native directory enumeration timed out")
+            if (timedOut.get()) throw ObservationBudgetReached("Native directory enumeration timed out", timeLimited = true)
             throw IOException("Native directory enumeration did not complete")
         }
         work.check()

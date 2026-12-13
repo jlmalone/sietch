@@ -69,7 +69,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             val detail = failure.message?.trimEnd('.') ?: "Scan needs another cycle"
             throw CliktError(
                 "Catalog scan deferred. $detail. The previous catalog, if any, is retained.",
-                statusCode = 75,
+                statusCode = if (failure.timeLimited && System.getenv("SIETCH_CLASSIFY_DEFERRALS") == "1") 79 else 75,
             )
         } catch (failure: FileSystemException) {
             if (failure !is AccessDeniedException &&
