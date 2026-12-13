@@ -428,13 +428,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     fun repairDirectory(path: String) = repairDirectories(listOf(path))
 
     fun repairDirectories(paths: List<String>) {
-        if ("" in paths) {
-            resetTraversal()
-            return
-        }
         val repairRoots = mutableListOf<String>()
-        for (path in paths.distinct().sorted()) {
-            if (repairRoots.none { path.startsWith("$it/") }) repairRoots += path
+        if ("" in paths) {
+            repairRoots += ""
+        } else {
+            for (path in paths.distinct().sorted()) {
+                if (repairRoots.none { path.startsWith("$it/") }) repairRoots += path
+            }
         }
         connection.prepareStatement("INSERT INTO traversal_repair(path) VALUES (?)").use { statement ->
             for (path in repairRoots) {
@@ -482,6 +482,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     private fun repairSubtree(path: String, check: () -> Unit) {
         for (table in traversalTables()) {
+            // Streaming preference is a retry decision, independent of the
+            // listing evidence this repair invalidates.
+            if (table == "traversal_streaming_listings") continue
+            if (path.isEmpty()) {
+                clearRowsInBatches(table, check)
+                continue
+            }
             val staged = table == workingTable
             val column = if (staged) "sort_key" else "path"
             connection.prepareStatement("""
