@@ -383,18 +383,13 @@ private data class PublicationEvidence(
             return
         }
         if (mountScope != null) {
-            val scoped = linuxScopedMetadata(path)
-            if (scoped != null) {
-                if (scoped.mountId.toString() != mountScope.substringAfterLast('/') || scoped.device.toString() != device) {
-                    throw DirectoryEvidenceChanged(parent)
-                }
-                if (scoped.fingerprint != file.fingerprint || scoped.size != file.size) {
-                    throw FileEvidenceChanged(file.path)
-                }
-                return
+            val scoped = linuxScopedMetadata(path) ?: throw DirectoryEvidenceChanged(parent)
+            if (scoped.mountId.toString() != mountScope.substringAfterLast('/') || scoped.device.toString() != device) {
+                throw DirectoryEvidenceChanged(parent)
             }
+            if (scoped.fingerprint != file.fingerprint || scoped.size != file.size) throw FileEvidenceChanged(file.path)
+            return
         }
-        if (!matchesScopedMount(path, mountScope)) throw DirectoryEvidenceChanged(parent)
         val indicators = try {
             changeIndicators(path, regularOnly = true)
         } catch (_: NoSuchFileException) {
@@ -438,12 +433,12 @@ private data class PublicationEvidence(
             try {
                 requireApfsAttachment(path)
                 if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(path)
-                val scoped = if (mountScope != null) linuxScopedMetadata(path, directory = true) else null
-                val matched = if (scoped != null) {
-                    scoped.mountId.toString() == mountScope?.substringAfterLast('/') &&
+                val matched = if (mountScope != null) {
+                    val scoped = linuxScopedMetadata(path, directory = true) ?: throw DirectoryEvidenceChanged(directory.path)
+                    scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
                         scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
                 } else {
-                    matchesScopedMount(path, mountScope) && changeIndicators(path).fingerprint == directory.fingerprint
+                    changeIndicators(path).fingerprint == directory.fingerprint
                 }
                 if (!matched) {
                     throw DirectoryEvidenceChanged(directory.path)
