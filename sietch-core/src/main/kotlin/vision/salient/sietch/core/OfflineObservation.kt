@@ -356,7 +356,7 @@ private fun collectObservation(
     try {
         if (useNative || enumeration != null) {
             val resume = enumeration?.resumeAt(rootIdentity)?.let(root::resolve)
-            walkListed(root, root, visitor, work, enumeration, useNative, resume)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative, resume)
         } else Files.walkFileTree(root, visitor)
     } catch (failure: ObservationBudgetReached) {
         try {
@@ -406,6 +406,7 @@ private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
 private fun walkListed(
     root: Path, path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork,
     enumeration: EnumerationCheckpoint?,
+    directories: Map<Path, String>,
     native: Boolean,
     resume: Path?,
 ) {
@@ -417,18 +418,20 @@ private fun walkListed(
         return
     }
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
-    val identity = changeIndicators(path).fingerprint
+    val identity = directories.getValue(path)
     val relative = root.relativize(path).toString()
     val preferred = resume?.takeIf { it != path && it.startsWith(path) }
         ?.let { path.resolve(path.relativize(it).getName(0)) }
         ?.takeIf { !Files.notExists(it, NOFOLLOW_LINKS) }
     // The hint only changes visit order. The complete listing below must still
     // contain the preferred child before the directory can contribute evidence.
-    if (preferred != null) walkListed(root, preferred, visitor, work, enumeration, native, resume)
+    if (preferred != null) walkListed(root, preferred, visitor, work, enumeration, directories, native, resume)
     var foundPreferred = preferred == null
     fun walkChild(child: Path) {
         if (child == preferred) foundPreferred = true
-        else walkListed(root, child, visitor, work, enumeration, native, null)
+        else walkListed(root, child, visitor, work, enumeration, directories, native, null)
+        // Once the child returns, the next budget check belongs to this listing.
+        work.nextEntry = path
     }
     work.nextEntry = path
     fun checkDirectory() {
