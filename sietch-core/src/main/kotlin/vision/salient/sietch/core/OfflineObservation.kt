@@ -910,6 +910,8 @@ private fun requireKnownFilesAccountedFor(
     root: Path, pending: PendingPublication, checkpoint: EnumerationCheckpoint, work: ObservationWork,
 ) {
     val mountScope = pending.evidence.mountScope
+    // Reuse only evidence that the final directory pass will verify again.
+    val verifiedRules = LinkedHashMap<Path, SietchIgnore?>()
     fun attributes(path: Path): BasicFileAttributes? = try {
         Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     } catch (_: NoSuchFileException) {
@@ -923,22 +925,41 @@ private fun requireKnownFilesAccountedFor(
         val rules = SietchIgnoreChain.create()
         var directory = root
         while (true) {
-            if (attributes(directory)?.isDirectory != true) {
-                if (directory != root && checkpoint.hasCompleteDirectory(root.relativize(directory.parent).toString())) {
-                    return@visitOmittedPublishedPaths root.relativize(directory).toString()
-                }
-                break
-            }
-            if (!matchesScopedMount(directory, mountScope) ||
-                Files.getAttribute(directory, "unix:dev", NOFOLLOW_LINKS).toString() != pending.evidence.device
-            ) throw TraversalChanged("Nested mount prevents verification of an omitted file")
-            val ignoreFile = directory.resolve(".sietchignore")
             val relativeDirectory = root.relativize(directory).toString()
-            ignoreIndicators(ignoreFile, mountScope, relativeDirectory)?.let { indicators ->
-                if (indicators.device.toString() != pending.evidence.device) throw TraversalChanged("Nested ignore-rule mount")
-                val bytes = readIgnoreRuleBytes(ignoreFile, indicators, mountScope, relativeDirectory, work)
-                rules.push(SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() }))
+            val localRules = if (verifiedRules.containsKey(directory)) {
+                verifiedRules[directory]
+            } else {
+                if (attributes(directory)?.isDirectory != true) {
+                    if (directory != root && checkpoint.hasCompleteDirectory(root.relativize(directory.parent).toString())) {
+                        return@visitOmittedPublishedPaths relativeDirectory
+                    }
+                    break
+                }
+                val metadata = changeIndicators(directory)
+                if (!matchesScopedMount(directory, mountScope) || metadata.device.toString() != pending.evidence.device) {
+                    throw TraversalChanged("Nested mount prevents verification of an omitted file")
+                }
+                val expected = checkpoint.completeDirectoryEvidence(relativeDirectory)
+                val ignoreFile = directory.resolve(".sietchignore")
+                val indicators = ignoreIndicators(ignoreFile, mountScope, relativeDirectory)
+                val bytes = indicators?.let {
+                    if (it.device.toString() != pending.evidence.device) throw TraversalChanged("Nested ignore-rule mount")
+                    readIgnoreRuleBytes(ignoreFile, it, mountScope, relativeDirectory, work)
+                }
+                val parsed = bytes?.let { SietchIgnore.parse(it.inputStream().bufferedReader().use { reader -> reader.readLines() }) }
+                if (expected != null) {
+                    val digest = if (indicators != null && bytes != null) ignoreEvidence(indicators, bytes) else null
+                    if (expected.fingerprint != metadata.fingerprint || expected.ignoreFingerprint != digest) {
+                        throw DirectoryEvidenceChanged(relativeDirectory)
+                    }
+                    if (bytes == null || bytes.size <= 16 * 1024) {
+                        if (verifiedRules.size == 32) verifiedRules.remove(verifiedRules.keys.first())
+                        verifiedRules[directory] = parsed
+                    }
+                }
+                parsed
             }
+            localRules?.let(rules::push)
             if (directory == parent) {
                 if (!rules.isIgnored(root.relativize(path)) && attributes(path)?.isRegularFile == true) {
                     throw DirectoryEvidenceChanged(relativeDirectory, "Listing omitted a previously cataloged file that still exists")

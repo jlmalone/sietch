@@ -466,6 +466,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeQuery().use { rows -> rows.next() }
         }
 
+    fun completeDirectoryEvidence(path: String): PublicationDirectory? =
+        connection.prepareStatement("SELECT fingerprint, ignore_fingerprint FROM traversal_directories WHERE path=? AND complete=1").use {
+            it.setString(1, path)
+            it.executeQuery().use { rows ->
+                if (rows.next()) PublicationDirectory(path, rows.getString(1), rows.getString(2)) else null
+            }
+        }
+
     fun directoryPages(epoch: String, afterPath: String?, pageSize: Int): Sequence<List<PublicationDirectory>> = sequence {
         requireCompleteRoot(epoch)
         var after = afterPath
