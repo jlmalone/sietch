@@ -2066,21 +2066,24 @@ private fun walkListed(
             ).apply { initCause(failure) }
         }
     }
-    fun streamFind(state: EnumerationCheckpoint, listingPath: Path, linuxFind: Boolean = false) {
+    fun visitRawStream(state: EnumerationCheckpoint, readInput: ((InputStream) -> Unit) -> Unit) {
         visitStreamedListing(state, nativeNames = true) { accept ->
-            work.nativeListing {
-                withNativeListing(listingPath, work, linuxFind) { input ->
-                    visitListingRecords(input, work, offset = 0) { record, _ ->
-                        if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
-                            throw IOException("Directory entry escaped its parent")
-                        }
-                        // Replayed names already passed path validation.
-                        accept(record, 2) {
-                            checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
-                        }
+            readInput { input ->
+                visitListingRecords(input, work, offset = 0) { record, _ ->
+                    if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
+                        throw IOException("Directory entry escaped its parent")
+                    }
+                    // Replayed names already passed path validation.
+                    accept(record, 2) {
+                        checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
                     }
                 }
             }
+        }
+    }
+    fun streamFind(state: EnumerationCheckpoint, listingPath: Path, linuxFind: Boolean = false) {
+        visitRawStream(state) { consume ->
+            work.nativeListing { withNativeListing(listingPath, work, linuxFind, consume) }
         }
     }
     val cached = enumeration?.listing(relative, identity)
@@ -2101,9 +2104,13 @@ private fun walkListed(
             enumeration?.rememberStreamingListing(relative)
             enumeration?.requestPriorityCapture(relative, identity, native = true)
         }, stream = {
-            enumeration?.rememberStreamingListing(relative)
-            checkDirectory()
-            visitListing(it, persisted = false)
+            if (enumeration != null) {
+                enumeration.rememberStreamingListing(relative)
+                visitRawStream(enumeration) { consume -> consume(it) }
+            } else {
+                checkDirectory()
+                visitListing(it, persisted = false)
+            }
         }) { spool ->
             checkDirectory()
             if (spool.size <= MAX_DIRECTORY_LISTING_BYTES) {
