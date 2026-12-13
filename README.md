@@ -119,6 +119,13 @@ and boot. After a remount, it starts a new traversal and rehashes files before
 reusing their results.
 [Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
 
+Linux tmpfs roots on x86-64 or arm64 use the same mount and boot
+binding. A saved directory position is reusable when the cursor
+advances and replay of the preceding page matches. A rejected cursor
+falls back to portable enumeration. Final validation on a writable
+tmpfs root still has to fit in one cycle.
+[Linux tmpfs directory offsets](https://github.com/torvalds/linux/commit/a2e459555c5f9da3e619b7e47a63f98574dc75f1)
+
 Read-only Linux ext2, FAT and NTFS3 mounts with unique mount IDs can also resume
 native directory paging. Writable mounts of those filesystems use portable
 enumeration. These cursors resume the listing. Final live validation still

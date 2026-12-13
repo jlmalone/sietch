@@ -38,7 +38,9 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EXFAT_X64("c", "getdents64", 0x000B0000),
     LINUX_EXFAT_ARM64("c", "getdents64", 0x0008C000),
     LINUX_EXT2_X64("c", "getdents64", 0x000B0000),
-    LINUX_EXT2_ARM64("c", "getdents64", 0x0008C000);
+    LINUX_EXT2_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_TMPFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_TMPFS_ARM64("c", "getdents64", 0x0008C000);
 
     val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
     val readOnlyDarwinFilesystem: String?
@@ -60,6 +62,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os.startsWith("Mac") && filesystem == "msdos" -> DARWIN_FAT_READ_ONLY
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT2_X64
                 os == "Linux" && filesystem == "ext2" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT2_ARM64
+                os == "Linux" && filesystem == "tmpfs" && architecture in setOf("amd64", "x86_64") -> LINUX_TMPFS_X64
+                os == "Linux" && filesystem == "tmpfs" && architecture in setOf("aarch64", "arm64") -> LINUX_TMPFS_ARM64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
                 os == "Linux" && filesystem == "btrfs" && architecture in setOf("amd64", "x86_64") -> LINUX_BTRFS_X64
