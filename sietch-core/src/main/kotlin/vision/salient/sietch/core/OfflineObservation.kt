@@ -872,6 +872,48 @@ private fun publicationPath(root: Path, relative: String): Path {
     return root.resolve(suffix)
 }
 
+private fun requireKnownFilesAccountedFor(
+    root: Path, pending: PendingPublication, checkpoint: EnumerationCheckpoint, work: ObservationWork,
+) {
+    val mountScope = pending.evidence.mountScope
+    fun attributes(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    }
+    for (relative in checkpoint.omittedPublishedPaths(pending.baseIdentity, work::check)) {
+        work.check()
+        val path = publicationPath(root, relative)
+        if (path == root) throw IOException("Invalid omitted file path")
+        val parent = requireNotNull(path.parent)
+        val rules = SietchIgnoreChain.create()
+        var directory = root
+        while (true) {
+            if (attributes(directory)?.isDirectory != true) break
+            if (!matchesScopedMount(directory, mountScope) ||
+                Files.getAttribute(directory, "unix:dev", NOFOLLOW_LINKS).toString() != pending.evidence.device
+            ) throw TraversalChanged("Nested mount prevents verification of an omitted file")
+            val ignoreFile = directory.resolve(".sietchignore")
+            val relativeDirectory = root.relativize(directory).toString()
+            ignoreIndicators(ignoreFile)?.let { indicators ->
+                if (indicators.device.toString() != pending.evidence.device) throw TraversalChanged("Nested ignore-rule mount")
+                val bytes = readIgnoreRuleBytes(ignoreFile, indicators, mountScope, relativeDirectory, work)
+                rules.push(SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() }))
+            }
+            if (directory == parent) {
+                if (!rules.isIgnored(root.relativize(path)) && attributes(path)?.isRegularFile == true) {
+                    throw DirectoryEvidenceChanged(relativeDirectory, "Listing omitted a previously cataloged file that still exists")
+                }
+                break
+            }
+            val next = directory.resolve(directory.relativize(parent).getName(0))
+            if (rules.isIgnored(root.relativize(next), isDirectory = true)) break
+            directory = next
+            work.check()
+        }
+    }
+}
+
 private fun <T> readValidationProgress(path: Path, serializer: KSerializer<T>, work: ObservationWork): T? =
     try {
         readPublicationFile(path, serializer, work)
@@ -1214,6 +1256,11 @@ private fun <T : Any> resumePublication(
             // Establish root and snapshot identity immediately before file checks.
             val root = pending.evidence.checkedRoot(resolveRoot)
             pending.evidence.requireSnapshot(root, work)
+            if (!pending.unchanged && enumeration != null && Files.getFileStore(root).type() in setOf("ext2", "ext4")) {
+                validationPhase = "known file omission verification"
+                requireKnownFilesAccountedFor(root, pending, enumeration, work)
+            }
+            validationPhase = "file metadata validation"
             validatePendingFiles(pending, files, root, work)
             validationPhase = "directory and ignore-rule validation"
             pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)

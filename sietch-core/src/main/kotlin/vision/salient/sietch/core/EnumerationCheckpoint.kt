@@ -498,6 +498,34 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             statement.executeQuery("SELECT 1 FROM $workingTable WHERE differs=1 LIMIT 1").use { it.next() }
         }
 
+    fun omittedPublishedPaths(identity: String?, check: () -> Unit): Sequence<String> = sequence {
+        if (!hasPublishedRows(identity)) return@sequence
+        val published = outputTable(requireNotNull(publishedSlot).first)
+        var after: ByteArray? = null
+        while (true) {
+            check()
+            val filter = if (after == null) "" else "WHERE old.sort_key>?"
+            val page = connection.prepareStatement("""
+                SELECT old.sort_key, NOT EXISTS (
+                    SELECT 1 FROM $workingTable staged WHERE staged.sort_key=old.sort_key
+                )
+                FROM $published old $filter ORDER BY old.sort_key LIMIT 512
+            """.trimIndent()).use { statement ->
+                after?.let { statement.setBytes(1, it) }
+                statement.executeQuery().use { rows ->
+                    buildList {
+                        while (rows.next()) add(rows.getBytes(1) to rows.getBoolean(2))
+                    }
+                }
+            }
+            if (page.isEmpty()) break
+            for ((key, omitted) in page) {
+                if (omitted) yield(key.toString(Charsets.UTF_16BE))
+            }
+            after = page.last().first
+        }
+    }
+
     fun stagedFilePage(after: String?): List<ObservedFile> {
         val filter = if (after == null) "" else "WHERE sort_key>?"
         return connection.prepareStatement("SELECT observation FROM $workingTable $filter ORDER BY sort_key LIMIT 128").use { statement ->
