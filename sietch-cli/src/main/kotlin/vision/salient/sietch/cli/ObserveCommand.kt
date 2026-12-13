@@ -14,8 +14,11 @@ import vision.salient.sietch.core.observeRootSummary
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -29,6 +32,7 @@ private data class Enrollment(
     val relativeRoot: String,
     val mountPath: String? = null,
     val mountRoot: String = "/",
+    val snapshotUuid: String? = null,
 )
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
@@ -57,7 +61,13 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         require(enrollment.format == 1)
         UUID.fromString(enrollment.originId)
         UUID.fromString(enrollment.rootId)
-        val linux = System.getProperty("os.name") == "Linux"
+        val os = System.getProperty("os.name")
+        val linux = os == "Linux"
+        enrollment.snapshotUuid?.let { uuid ->
+            require(os.startsWith("Mac") && isCanonicalUuid(uuid) && enrollment.mountPath != null) {
+                "An APFS snapshot enrollment requires its UUID and mounted path on macOS"
+            }
+        }
         if (linux) {
             require(enrollment.volumeUuid.matches(Regex("[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{16}")) ||
                 isCanonicalUuid(enrollment.volumeUuid)
@@ -78,6 +88,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
+        bindSnapshotEnrollment(state, enrollment.snapshotUuid)
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
             ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
@@ -101,6 +112,29 @@ private data class LinuxMount(val id: Long, val target: Path, val deviceNumber: 
 
 private fun isCanonicalUuid(value: String): Boolean =
     runCatching { UUID.fromString(value).toString().equals(value, ignoreCase = true) }.getOrDefault(false)
+
+private fun bindSnapshotEnrollment(state: Path, snapshotUuid: String?) {
+    val binding = state.resolve("apfs-snapshot-enrollment")
+    if (Files.notExists(binding, NOFOLLOW_LINKS)) {
+        if (snapshotUuid == null) return
+        if (!Files.notExists(state, NOFOLLOW_LINKS)) {
+            require(Files.isDirectory(state, NOFOLLOW_LINKS) && Files.list(state).use { !it.findAny().isPresent }) {
+                "Use a new root ID when enrolling a snapshot"
+            }
+        }
+        Files.createDirectories(state)
+        try {
+            Files.writeString(binding, UUID.fromString(snapshotUuid).toString(), CREATE_NEW, WRITE)
+        } catch (_: FileAlreadyExistsException) {
+            // A concurrent scan reached the same enrollment. Verify its binding below.
+        }
+    }
+    require(snapshotUuid != null && Files.isRegularFile(binding, NOFOLLOW_LINKS) &&
+        Files.size(binding) == 36L &&
+        Files.newInputStream(binding, NOFOLLOW_LINKS).use { it.readNBytes(37).decodeToString() }
+            .equals(snapshotUuid, ignoreCase = true)
+    ) { "The saved catalog root belongs to a different enrollment" }
+}
 
 private fun linuxMount(enrollment: Enrollment): LinuxMount {
     val device = linuxDiskAlias(Path.of("/dev/disk/by-uuid"), enrollment.volumeUuid)
@@ -166,10 +200,19 @@ private fun matchesEnrollment(mount: Path, enrollment: Enrollment): Boolean {
     val info = volumeInfo(mount)
     return info["Mount Point"] == mount.toString() &&
         info["Volume UUID"].equals(enrollment.volumeUuid, ignoreCase = true) &&
-        info["Disk / Partition UUID"].equals(enrollment.partitionUuid, ignoreCase = true)
+        info["Disk / Partition UUID"].equals(enrollment.partitionUuid, ignoreCase = true) &&
+        (enrollment.snapshotUuid == null || info["Volume Read-Only"] == "Yes" &&
+            info["APFS Snapshot UUID"].equals(enrollment.snapshotUuid, ignoreCase = true))
 }
 
 private fun findEnrolledMount(enrollment: Enrollment): Path {
+    enrollment.mountPath?.let { value ->
+        val path = Path.of(value)
+        require(path.isAbsolute && path == path.toRealPath() && Files.isDirectory(path, NOFOLLOW_LINKS) &&
+            matchesEnrollment(path, enrollment)
+        ) { "Enrolled mount path is unavailable or does not match the volume" }
+        return path
+    }
     val candidates = Files.list(Path.of("/Volumes")).use { mounts ->
         mounts.filter { Files.isDirectory(it, NOFOLLOW_LINKS) }
             .filter { matchesEnrollment(it, enrollment) }

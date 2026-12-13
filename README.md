@@ -93,6 +93,13 @@ final directory validation after each page. The mount must be read-only and
 checks named APFS data mounts as well as snapshot device nodes, and rejects
 roots containing nested mounts. Sietch uses an existing mount.
 [APFS snapshots](https://support.apple.com/en-ca/guide/disk-utility/dskuf82354dc/mac)
+
+To pin one mounted macOS snapshot in `sietch observe`, give it a new
+`rootId` and set `snapshotUuid` and the absolute `mountPath` in the enrollment.
+Use the filesystem and partition identifiers reported for that mounted
+snapshot. Keep the snapshot catalog separate from the live-volume catalog.
+Sietch stores the binding beside the catalog and rejects a later attempt to
+reuse that root ID for a different snapshot.
 On macOS APFS roots and Linux ext4 or Btrfs roots on x86-64 or arm64, Sietch can save the
 native directory position after each completed listing page. It checks directory
 change evidence around each page and verifies the preceding page on resume.
