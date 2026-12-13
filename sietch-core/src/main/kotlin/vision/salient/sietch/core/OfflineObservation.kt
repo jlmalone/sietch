@@ -805,7 +805,7 @@ private fun collectObservation(
     }
     try {
         if (useNative || enumeration != null) {
-            walkListed(root, root, visitor, work, enumeration, directories, useNative)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true)
         } else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
@@ -846,6 +846,7 @@ private fun walkListed(
     enumeration: EnumerationCheckpoint?,
     directories: Map<Path, EnumerationCheckpoint.TraversalDirectory>,
     native: Boolean,
+    resumed: Boolean,
 ) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -861,15 +862,23 @@ private fun walkListed(
         visitor.postVisitDirectory(path, null)
         return
     }
-    fun walkChild(child: Path) {
-        walkListed(root, child, visitor, work, enumeration, directories, native)
+    fun walkChild(child: Path, uncached: Boolean) {
+        work.check()
+        // A resumed traversal validates every staged regular file before
+        // publication. An uncached listing can therefore replay names without
+        // repeating metadata reads for files it already staged.
+        if (resumed && uncached && enumeration?.hasStagedFile(root.relativize(child).toString()) == true) {
+            work.entry(directory = false, charge = false)
+            return
+        }
+        walkListed(root, child, visitor, work, enumeration, directories, native, resumed)
     }
     fun checkDirectory() {
         if (changeIndicators(path).fingerprint != identity) throw TraversalChanged("Directory changed during enumeration")
     }
     fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
         visitListedChildren(path, input, work, offset) { child, end ->
-            walkChild(child)
+            walkChild(child, uncached = !persisted)
             if (persisted) enumeration?.advanceDirectory(relative, end)
         }
     }
@@ -947,7 +956,7 @@ private fun walkListed(
                             spool = null
                         }
                     }
-                    walkChild(child)
+                    walkChild(child, uncached = true)
                 }
             }
             checkDirectory()

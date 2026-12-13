@@ -228,6 +228,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         if (++pending >= 256) flush()
     }
 
+    private val stagedFileExists = connection.prepareStatement("SELECT 1 FROM $workingTable WHERE sort_key=?")
+
+    fun hasStagedFile(path: String): Boolean {
+        stagedFileExists.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
+        return stagedFileExists.executeQuery().use { it.next() }
+    }
+
     fun stagedDirectories(check: () -> Unit): List<PublicationDirectory> =
         connection.createStatement().use { statement ->
             statement.executeQuery("SELECT path, fingerprint, ignore_fingerprint, complete FROM traversal_directories").use { rows ->

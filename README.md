@@ -60,6 +60,8 @@ directories and prior scans. Listings for unfinished directories stay pinned.
 If a listing exceeds cache capacity, that directory still uses a streaming
 walk. Native macOS listings stream the spool prefix and remaining entries
 together when the spool fills. Completed child subtrees remain reusable.
+When replaying an uncached listing, Sietch reuses file rows already staged
+in the same traversal. Those rows go through pending publication validation.
 An uncached directory still needs a complete enumeration before publication.
 On bounded scans, native enumeration uses the remaining scan time. Manual
 scans without a cycle limit use a 20-second timeout per native listing.
