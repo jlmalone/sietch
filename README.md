@@ -161,6 +161,12 @@ zero-length read stops the scan and preserves the published catalog.
 The final validation pass still runs within one cycle.
 [Linux ISO 9660 directory iterator](https://github.com/torvalds/linux/blob/master/fs/isofs/dir.c)
 
+Read-only Linux EROFS mounts with a unique mount ID also support native
+directory checkpoints on x86-64 and arm64. Sietch verifies the preceding
+page before advancing from a saved offset. Final publication validation
+still runs within one cycle.
+[Linux EROFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/erofs/dir.c)
+
 Linux tmpfs roots on x86-64 or arm64 use the same mount and boot
 binding. A saved directory position is reusable when the cursor
 advances and replay of the preceding page matches. A rejected cursor

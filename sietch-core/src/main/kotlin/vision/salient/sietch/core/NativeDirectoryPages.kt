@@ -46,6 +46,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_HFSPLUS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_ISO9660_X64("c", "getdents64", 0x000B0000),
     LINUX_ISO9660_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_EROFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_EROFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_F2FS_X64("c", "getdents64", 0x000B0000),
     LINUX_F2FS_ARM64("c", "getdents64", 0x0008C000);
 
@@ -79,6 +81,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "hfsplus" && architecture in setOf("aarch64", "arm64") -> LINUX_HFSPLUS_ARM64
                 os == "Linux" && filesystem == "iso9660" && architecture in setOf("amd64", "x86_64") -> LINUX_ISO9660_X64
                 os == "Linux" && filesystem == "iso9660" && architecture in setOf("aarch64", "arm64") -> LINUX_ISO9660_ARM64
+                os == "Linux" && filesystem == "erofs" && architecture in setOf("amd64", "x86_64") -> LINUX_EROFS_X64
+                os == "Linux" && filesystem == "erofs" && architecture in setOf("aarch64", "arm64") -> LINUX_EROFS_ARM64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
                 os == "Linux" && filesystem == "f2fs" && architecture in setOf("amd64", "x86_64") -> LINUX_F2FS_X64

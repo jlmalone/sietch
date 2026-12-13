@@ -1265,7 +1265,8 @@ private fun collectObservation(
     val os = System.getProperty("os.name")
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
-    val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660")
+    val readOnlyLinuxPaging = os == "Linux" &&
+        filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
     if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
