@@ -225,6 +225,8 @@ internal data class PublicationDirectory(val path: String, val fingerprint: Stri
 
 internal open class TraversalChanged(message: String) : IOException(message)
 
+internal class IncompleteTraversalEvidence : TraversalChanged("Directory traversal still has incomplete evidence or pending repairs")
+
 internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
     TraversalChanged("Directory membership or ignore evidence changed")
 
@@ -243,6 +245,7 @@ private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception) {
         is DirectoryBatchEvidenceChanged -> repairDirectories(failure.relativeDirectories)
         is FileEvidenceChanged -> repairFile(failure.relativeFile)
         is FileBatchEvidenceChanged -> repairFiles(failure.relativeFiles)
+        is IncompleteTraversalEvidence -> Unit
         else -> resetTraversal()
     }
 }
@@ -875,7 +878,7 @@ private fun <T : Any> observeRootResult(
                                 resumePublication(
                                     originId, rootId, base, currentIdentity, current, pendingFiles, work, resolveRoot, enumeration,
                                     resultOf = resultOf,
-                                ) ?: throw TraversalChanged("Resumed traversal no longer matches the observed tree")
+                                ) ?: throw IncompleteTraversalEvidence()
                             }
                         }
                     }
@@ -977,8 +980,9 @@ private fun <T : Any> resumePublication(
                 failure.reason in setOf("Permission denied", "Operation not permitted"))) throw failure
         // An invalid candidate is disposable. The previous published root
         // remains authoritative and the next traversal can still reuse hashes.
-        files.discard()
         enumeration?.invalidateEvidence(failure)
+        enumeration?.flush()
+        files.discard()
         return null
     }
     if (!candidate.first) Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)

@@ -46,6 +46,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     listing_offset INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0
                 )
             """.trimIndent())
+            it.executeUpdate("CREATE INDEX IF NOT EXISTS traversal_incomplete ON traversal_directories(path) WHERE complete=0")
             it.executeUpdate("DROP TABLE IF EXISTS traversal_files")
             it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_native_positions (
@@ -308,15 +309,19 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun requireCompleteRoot(epoch: String) {
         val matches = connection.prepareStatement("""
-            SELECT 1 FROM traversal_epoch
-            WHERE id=1 AND started=? AND EXISTS (
-                SELECT 1 FROM traversal_directories WHERE path='' AND complete=1
-            )
+            SELECT EXISTS (SELECT 1 FROM traversal_directories WHERE path='' AND complete=1)
+               AND NOT EXISTS (SELECT 1 FROM traversal_directories WHERE complete=0)
+               AND NOT EXISTS (SELECT 1 FROM traversal_repair)
+            FROM traversal_epoch WHERE id=1 AND started=?
         """.trimIndent()).use {
             it.setString(1, epoch)
-            it.executeQuery().use { rows -> rows.next() }
+            it.executeQuery().use { rows -> if (rows.next()) rows.getBoolean(1) else null }
         }
-        if (!matches) throw TraversalChanged("Complete root evidence no longer matches the pending traversal")
+        when (matches) {
+            null -> throw TraversalChanged("Complete root evidence no longer matches the pending traversal")
+            false -> throw IncompleteTraversalEvidence()
+            true -> Unit
+        }
     }
 
     fun directoryPages(epoch: String, afterPath: String?, pageSize: Int): Sequence<List<PublicationDirectory>> = sequence {
