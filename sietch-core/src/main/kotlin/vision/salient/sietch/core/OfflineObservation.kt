@@ -142,8 +142,16 @@ private class ObservationCheckpoint(private val path: Path) {
         partials.remove(relativePath)
         if (partials.size >= MAX_PARTIAL_FILES) partials.remove(partials.keys.first())
         partials[relativePath] = partial
-        val contents = Json.encodeToString(ListSerializer(PartialFileHash.serializer()), partials.values.toList())
-        if (contents.encodeToByteArray().size <= MAX_PARTIAL_BYTES) replaceObservation(partialPath, contents)
+        val serializer = ListSerializer(PartialFileHash.serializer())
+        while (true) {
+            val contents = Json.encodeToString(serializer, partials.values.toList())
+            if (contents.encodeToByteArray().size <= MAX_PARTIAL_BYTES) {
+                replaceObservation(partialPath, contents)
+                return
+            }
+            if (partials.size == 1) throw IOException("Hash checkpoint exceeds the byte limit")
+            partials.remove(partials.keys.first())
+        }
     }
 
     fun discardPartial() { Files.deleteIfExists(partialPath) }
