@@ -346,15 +346,16 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
-    fun claimPriorityCapture(): PriorityCapture? {
-        val request = connection.createStatement().use {
+    fun pendingPriorityCapture(): PriorityCapture? =
+        connection.createStatement().use {
             it.executeQuery("SELECT path,fingerprint,native FROM traversal_priority_capture WHERE id=1").use { rows ->
                 if (rows.next()) PriorityCapture(rows.getString(1), rows.getString(2), rows.getBoolean(3)) else null
             }
-        } ?: return null
+        }
+
+    fun finishPriorityCapture() {
         connection.createStatement().use { pending += it.executeUpdate("DELETE FROM traversal_priority_capture") }
         flush()
-        return request
     }
 
     fun rejectedDirectoryCursor(path: String, fingerprint: String): Boolean =

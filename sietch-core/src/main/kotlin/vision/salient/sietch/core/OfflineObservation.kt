@@ -2046,7 +2046,7 @@ private fun walkListed(
 private class ListingCaptureFull : IOException("Directory listing exceeds the spool budget")
 
 private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCheckpoint, work: ObservationWork) {
-    val request = state.claimPriorityCapture() ?: return
+    val request = state.pendingPriorityCapture() ?: return
     val path = publicationPath(root, request.path)
     fun matches(): Boolean = try {
         Files.isDirectory(path, NOFOLLOW_LINKS) && path.toRealPath() == root.toRealPath().resolve(request.path) &&
@@ -2054,7 +2054,10 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
     } catch (_: NoSuchFileException) {
         false
     }
-    if (!matches()) return
+    if (!matches() || state.listing(request.path, request.fingerprint)?.use { true } == true) {
+        state.finishPriorityCapture()
+        return
+    }
     fun retain(spool: ListingSpool) {
         if (!matches() || spool.size == 0L) return
         if (spool.size <= MAX_DIRECTORY_LISTING_BYTES) {
@@ -2087,7 +2090,12 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         }
     } catch (_: ListingCaptureFull) {
         // The ordinary streaming path remains selected for this directory.
+    } catch (failure: ObservationBudgetReached) {
+        // Give streaming traversal the next cycle after a full capture attempt.
+        state.finishPriorityCapture()
+        throw failure
     }
+    state.finishPriorityCapture()
 }
 
 private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
