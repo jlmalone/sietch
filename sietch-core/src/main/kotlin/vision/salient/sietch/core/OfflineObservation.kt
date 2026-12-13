@@ -1295,6 +1295,7 @@ private fun collectObservation(
             else -> "/${pageBackend.name}"
         }
     val epoch = enumeration?.beginTraversal(base, started.toString(), work::check)
+    if (enumeration != null) captureListingFirst(root, mountScope, enumeration, work)
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true ||
         (os.startsWith("Mac") && filesystem == "ntfs")
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
@@ -1892,6 +1893,7 @@ private fun walkListed(
         var persisted = false
         readNativeListing(path, work, captureTimedOut = {
             enumeration?.rememberStreamingListing(relative)
+            enumeration?.requestPriorityCapture(relative, identity, native = true)
         }, stream = {
             enumeration?.rememberStreamingListing(relative)
             checkDirectory()
@@ -1938,6 +1940,7 @@ private fun walkListed(
         var buffered: ByteArrayOutputStream? = ByteArrayOutputStream()
         var spool: ListingSpool? = null
         var persisted = false
+        var capturing = true
         try {
             Files.newDirectoryStream(path).use { stream ->
                 for (child in stream) {
@@ -1957,6 +1960,7 @@ private fun walkListed(
                             val spill = ListingSpool(work)
                             spool = spill
                             if (!spill.append(prefix)) {
+                                capturing = false
                                 spill.close()
                                 spool = null
                                 visitListing(prefix.inputStream(), persisted = false)
@@ -1966,6 +1970,7 @@ private fun walkListed(
                         if (spill != null) {
                             if (spill.append(bytes)) continue
                             // An oversized directory still supports streaming traversal.
+                            capturing = false
                             visitListing(spill.rewind(), persisted = false)
                             spill.close()
                             spool = null
@@ -1974,6 +1979,7 @@ private fun walkListed(
                     walkChild(child, uncached = true)
                 }
             }
+            capturing = false
             checkDirectory()
             val spill = spool
             if (spill != null) {
@@ -1992,6 +1998,7 @@ private fun walkListed(
             throw failure.cause ?: failure
         } catch (failure: ObservationBudgetReached) {
             if (!persisted) enumeration?.rememberStreamingListing(relative)
+            if (capturing) enumeration?.requestPriorityCapture(relative, identity, native = false)
             throw failure
         } finally {
             spool?.close()
@@ -2000,6 +2007,51 @@ private fun walkListed(
     checkDirectory()
     visitor.postVisitDirectory(path, null)
     enumeration?.finishDirectory(relative)
+}
+
+private class ListingCaptureFull : IOException("Directory listing exceeds the spool budget")
+
+private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCheckpoint, work: ObservationWork) {
+    val request = state.claimPriorityCapture() ?: return
+    val path = publicationPath(root, request.path)
+    fun matches(): Boolean = try {
+        Files.isDirectory(path, NOFOLLOW_LINKS) && path.toRealPath() == root.toRealPath().resolve(request.path) &&
+            matchesScopedMount(path, scope) && changeIndicators(path).fingerprint == request.fingerprint
+    } catch (_: NoSuchFileException) {
+        false
+    }
+    if (!matches()) return
+    fun retain(spool: ListingSpool) {
+        if (!matches() || spool.size == 0L) return
+        if (spool.size <= MAX_DIRECTORY_LISTING_BYTES) {
+            val listing = spool.rewind().readNBytes(spool.size.toInt())
+            if (listing.size.toLong() != spool.size || listing.last() != 0.toByte()) {
+                throw DirectoryEvidenceChanged(request.path, "Incomplete priority directory listing")
+            }
+            state.recordListing(request.path, request.fingerprint, listing)
+        } else {
+            state.recordCompletedSpool(request.path, request.fingerprint, spool.size, spool::retain)
+        }
+    }
+    try {
+        if (request.native) {
+            readNativeListing(path, work, captureTimedOut = {}, stream = { throw ListingCaptureFull() }, consume = ::retain)
+        } else {
+            ListingSpool(work).use { spool ->
+                Files.newDirectoryStream(path).use { children ->
+                    for (child in children) {
+                        work.check()
+                        val name = child.fileName.toString()
+                        if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+                        if (!spool.append(("./$name").encodeToByteArray() + 0.toByte())) throw ListingCaptureFull()
+                    }
+                }
+                retain(spool)
+            }
+        }
+    } catch (_: ListingCaptureFull) {
+        // The ordinary streaming path remains selected for this directory.
+    }
 }
 
 private class ListingSpool(private val work: ObservationWork) : AutoCloseable {

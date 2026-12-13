@@ -121,6 +121,9 @@ capturing a large directory, Sietch can retain completed spools for
 multiple directories within a shared 64 MiB limit per enrolled root.
 New captures store basenames under the listed directory, so deep paths
 consume fewer bytes. Existing absolute-path captures remain readable.
+If initial capture runs out of time, the next matching traversal gives
+that directory one capture attempt before it walks other directories.
+Sietch checks the directory identity before and after this attempt.
 Traversal can resume from the saved byte position without copying the
 completed listing into SQLite. The spool is discarded if its evidence
 changes or traversal finishes. A listing that cannot reach end of

@@ -74,6 +74,11 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_streaming_listings (path TEXT PRIMARY KEY)")
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_priority_capture (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL, fingerprint TEXT NOT NULL, native INTEGER NOT NULL
+                )
+            """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_rejected_native_directories (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
@@ -330,6 +335,28 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
+    data class PriorityCapture(val path: String, val fingerprint: String, val native: Boolean)
+
+    fun requestPriorityCapture(path: String, fingerprint: String, native: Boolean) {
+        connection.prepareStatement("INSERT OR IGNORE INTO traversal_priority_capture VALUES (1,?,?,?)").use {
+            it.setString(1, path)
+            it.setString(2, fingerprint)
+            it.setInt(3, if (native) 1 else 0)
+            pending += it.executeUpdate()
+        }
+    }
+
+    fun claimPriorityCapture(): PriorityCapture? {
+        val request = connection.createStatement().use {
+            it.executeQuery("SELECT path,fingerprint,native FROM traversal_priority_capture WHERE id=1").use { rows ->
+                if (rows.next()) PriorityCapture(rows.getString(1), rows.getString(2), rows.getBoolean(3)) else null
+            }
+        } ?: return null
+        connection.createStatement().use { pending += it.executeUpdate("DELETE FROM traversal_priority_capture") }
+        flush()
+        return request
+    }
+
     fun rejectedDirectoryCursor(path: String, fingerprint: String): Boolean =
         connection.prepareStatement("SELECT 1 FROM traversal_rejected_native_directories WHERE path=? AND fingerprint=?").use {
             it.setString(1, path)
@@ -489,6 +516,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM traversal_epoch")
             it.executeUpdate("DELETE FROM traversal_repair")
+            it.executeUpdate("DELETE FROM traversal_priority_capture")
         }
         pending++
     }
