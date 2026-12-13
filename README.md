@@ -47,6 +47,8 @@ cycle. Sietch checkpoints file metadata validation against that candidate's
 file index. The cursor advances only after checking the file's recorded
 identity, metadata, and device. Before publishing, Sietch also rechecks
 directory membership evidence, ignore rules, and the enrolled root.
+Large directory sets use four low-priority validation workers under the same
+scan deadline. Publication still requires every directory check to succeed.
 Until publication, the prior observation remains available.
 
 Bounded traversal also saves completed subtrees, their file observations, and

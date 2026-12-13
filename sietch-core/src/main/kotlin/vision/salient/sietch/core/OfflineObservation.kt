@@ -40,7 +40,10 @@ import java.nio.file.attribute.FileTime
 import java.time.Instant
 import java.util.Timer
 import java.util.TimerTask
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 @Serializable
 data class ObservedFile(
@@ -184,6 +187,12 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
         return TimeUnit.NANOSECONDS.toMillis(remaining).coerceIn(1, 20_000)
     }
 
+    fun remainingValidationNanos(): Long {
+        check()
+        val budget = limits ?: return Long.MAX_VALUE
+        return (TimeUnit.SECONDS.toNanos(budget.seconds) - (System.nanoTime() - started)).coerceAtLeast(1)
+    }
+
     fun entry(directory: Boolean, charge: Boolean = true) {
         check()
         if (charge) {
@@ -223,7 +232,7 @@ private data class PublicationEvidence(
 
     fun validate(resolveRoot: () -> Path, work: ObservationWork) {
         val root = checkedRoot(resolveRoot)
-        for (directory in directories) {
+        fun validateDirectory(directory: PublicationDirectory) {
             work.check()
             val path = publicationPath(root, directory.path)
             if (changeIndicators(path).fingerprint != directory.fingerprint) throw TraversalChanged("Directory changed during scan")
@@ -231,6 +240,34 @@ private data class PublicationEvidence(
                 throw TraversalChanged("Ignore rules changed during scan")
             }
         }
+        if (directories.size < 128) {
+            directories.forEach(::validateDirectory)
+        } else {
+            val workers = Executors.newFixedThreadPool(4) { task ->
+                Thread(task, "sietch-directory-validation").apply {
+                    isDaemon = true
+                    priority = Thread.MIN_PRIORITY
+                }
+            }
+            try {
+                val tasks = (0 until 4).map { worker ->
+                    workers.submit {
+                        for (index in worker until directories.size step 4) validateDirectory(directories[index])
+                    }
+                }
+                for (task in tasks) task.get(work.remainingValidationNanos(), TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                throw ObservationBudgetReached("Directory validation time budget exhausted")
+            } catch (failure: ExecutionException) {
+                throw (failure.cause ?: failure)
+            } catch (failure: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Directory validation interrupted", failure)
+            } finally {
+                workers.shutdownNow()
+            }
+        }
+        checkedRoot(resolveRoot)
         work.check()
     }
 }
