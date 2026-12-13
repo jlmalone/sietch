@@ -2329,7 +2329,8 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
     val request = state.pendingPriorityCapture() ?: return
     val path = publicationPath(root, request.path)
     fun matches(): Boolean = try {
-        Files.isDirectory(path, NOFOLLOW_LINKS) && path.toRealPath() == root.toRealPath().resolve(request.path) &&
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory &&
+            path.toRealPath() == root.toRealPath().resolve(request.path) &&
             matchesScopedMount(path, scope) && changeIndicators(path).fingerprint == request.fingerprint
     } catch (_: NoSuchFileException) {
         false
@@ -2339,6 +2340,7 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         return
     }
     fun retain(spool: ListingSpool) {
+        work.check()
         if (!matches() || spool.size == 0L) return
         if (spool.size <= MAX_DIRECTORY_LISTING_BYTES) {
             val listing = spool.rewind().readNBytes(spool.size.toInt())
@@ -2379,6 +2381,8 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
                 retain(spool)
             }
         }
+    } catch (failure: DirectoryIteratorException) {
+        throw failure.cause ?: failure
     } catch (failure: LinuxCatalogFileChanged) {
         throw DirectoryEvidenceChanged(request.path).apply { initCause(failure) }
     } catch (_: ListingCaptureFull) {
