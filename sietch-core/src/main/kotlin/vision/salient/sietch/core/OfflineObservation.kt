@@ -251,8 +251,9 @@ internal open class TraversalChanged(message: String) : IOException(message)
 
 internal class IncompleteTraversalEvidence : TraversalChanged("Directory traversal still has incomplete evidence or pending repairs")
 
-internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
-    TraversalChanged("Directory membership or ignore evidence changed")
+internal class DirectoryEvidenceChanged(
+    val relativeDirectory: String, message: String = "Directory membership or ignore evidence changed",
+) : TraversalChanged(message)
 
 private class UnsupportedObservationEntry : IOException("Unsupported file type")
 
@@ -1242,7 +1243,7 @@ private fun collectObservation(
         (darwinMount?.let { "/darwin-$filesystem/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity, work::check)
-    val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
+    val pageBackend = if (enumeration == null ||
         (requiresMountScope && mountScope == null) ||
         (readOnlyLinuxPaging && store?.isReadOnly != true) ||
         (readOnlyDarwinPaging && darwinMount == null) ||
@@ -1364,9 +1365,6 @@ private fun collectObservation(
         if (useNative || enumeration != null) {
             walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, pageBackend)
         } else Files.walkFileTree(root, visitor)
-    } catch (failure: NativeCursorUnavailable) {
-        enumeration?.rejectNativeCursor(rootIdentity)
-        throw TraversalChanged("Native directory cursor rejected for this root: ${failure.message}")
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
@@ -1757,8 +1755,7 @@ private fun walkListed(
         }
     }
     fun walkNativePages(state: EnumerationCheckpoint, backend: DirectoryPageBackend): Boolean {
-        val saved = state.nativePosition(relative)
-        var cursor = saved
+        var cursor = state.nativePosition(relative)
         var partial = state.nativePageProgress(relative)
         while (true) {
             work.check()
@@ -1775,7 +1772,8 @@ private fun walkListed(
                 return false
             }
             val pages = reader.use {
-                if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
+                val previousPage = cursor
+                if (previousPage != null && it.read(previousPage.start)?.first != previousPage) {
                     throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
                 // Close the descriptor before descending into children. Read
@@ -1828,6 +1826,18 @@ private fun walkListed(
             }
         }
     }
+    fun tryNativePages(state: EnumerationCheckpoint, backend: DirectoryPageBackend): Boolean {
+        if (state.rejectedDirectoryCursor(relative, identity)) return false
+        return try {
+            walkNativePages(state, backend)
+        } catch (failure: NativeCursorUnavailable) {
+            state.rejectDirectoryCursor(relative, identity)
+            state.rememberStreamingListing(relative)
+            throw DirectoryEvidenceChanged(
+                relative, "Native directory cursor rejected. This directory will use streaming enumeration on retry.",
+            ).apply { initCause(failure) }
+        }
+    }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         cached.use {
@@ -1836,7 +1846,7 @@ private fun walkListed(
         }
     } else if (checkpoint.offset != 0L) {
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
-    } else if (pageBackend != null && enumeration != null && walkNativePages(enumeration, pageBackend)) {
+    } else if (pageBackend != null && enumeration != null && tryNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native && enumeration?.streamsNativeListing(relative) == true) {
         val parentBytes = (path.toString().trimEnd('/') + "/").encodeToByteArray()

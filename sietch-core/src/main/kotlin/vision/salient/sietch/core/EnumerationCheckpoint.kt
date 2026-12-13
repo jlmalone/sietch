@@ -35,7 +35,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
-            it.executeUpdate("CREATE TABLE IF NOT EXISTS rejected_native_cursor (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listings (path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listing_pages (path TEXT NOT NULL, ordinal INTEGER NOT NULL, page BLOB NOT NULL, PRIMARY KEY(path, ordinal))")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS checkpoint_root (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
@@ -60,6 +59,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_streaming_listings (path TEXT PRIMARY KEY)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_rejected_native_directories (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("""
@@ -312,12 +312,29 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
+    fun rejectedDirectoryCursor(path: String, fingerprint: String): Boolean =
+        connection.prepareStatement("SELECT 1 FROM traversal_rejected_native_directories WHERE path=? AND fingerprint=?").use {
+            it.setString(1, path)
+            it.setString(2, fingerprint)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+
+    fun rejectDirectoryCursor(path: String, fingerprint: String) {
+        connection.prepareStatement("INSERT OR REPLACE INTO traversal_rejected_native_directories VALUES (?,?)").use {
+            it.setString(1, path)
+            it.setString(2, fingerprint)
+            it.executeUpdate()
+        }
+        pending++
+    }
+
     data class ListingPrefix(val entries: Long, val digest: ByteArray)
 
     private fun prefixTable(native: Boolean) = if (native) "traversal_native_stream_prefixes" else "traversal_portable_prefixes"
 
     private fun traversalTables() = listOf(
         "traversal_directories", "traversal_native_positions", "traversal_native_page_progress", "traversal_streaming_listings",
+        "traversal_rejected_native_directories",
         prefixTable(false), prefixTable(true), workingTable,
     )
 
@@ -515,7 +532,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         for (table in traversalTables()) {
             // Streaming preference is a retry decision, independent of the
             // listing evidence this repair invalidates.
-            if (table == "traversal_streaming_listings") continue
+            if (table == "traversal_streaming_listings" || table == "traversal_rejected_native_directories") continue
             if (path.isEmpty()) {
                 clearRowsInBatches(table, check)
                 continue
@@ -780,23 +797,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(1, rootIdentity)
             it.executeQuery().use { rows -> rows.next() }
         }
-
-    fun rejectedNativeCursor(rootIdentity: String): Boolean =
-        connection.prepareStatement("SELECT 1 FROM rejected_native_cursor WHERE id=1 AND identity=?").use {
-            it.setString(1, rootIdentity)
-            it.executeQuery().use { rows -> rows.next() }
-        }
-
-    fun rejectNativeCursor(rootIdentity: String) {
-        connection.prepareStatement("""
-            INSERT INTO rejected_native_cursor(id, identity) VALUES (1, ?)
-            ON CONFLICT(id) DO UPDATE SET identity=excluded.identity
-        """.trimIndent()).use {
-            it.setString(1, rootIdentity)
-            it.executeUpdate()
-        }
-        pending++
-    }
 
     fun rememberNative(rootIdentity: String) {
         connection.prepareStatement("""

@@ -111,8 +111,9 @@ change evidence around each page and verifies the preceding page on resume.
 If the cycle stops midway through a native page, Sietch retains the
 completed child position. On resume it rereads that page and only skips
 those children when the full page matches the checkpoint.
-If the native cursor is rejected, Sietch abandons the pending traversal and
-uses the portable reader on the next scan. Writable volumes still require
+Sietch repeats the preceding-page check whenever it reopens a descriptor.
+If a native cursor is rejected, Sietch repairs that directory subtree and
+uses streaming enumeration there on retry. Writable volumes still require
 the final directory evidence pass in one cycle.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
 
