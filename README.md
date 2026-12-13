@@ -78,13 +78,18 @@ final directory validation after each page. The mount must be read-only and
 `diskutil` must report the same snapshot UUID. A normal read-only volume does
 not qualify. Sietch uses an existing mount and does not create or mount snapshots.
 [APFS snapshots](https://support.apple.com/en-ca/guide/disk-utility/dskuf82354dc/mac)
-On macOS APFS roots and Linux ext4 roots on x86-64 or arm64, Sietch can save the
+On macOS APFS roots and Linux ext4 or Btrfs roots on x86-64 or arm64, Sietch can save the
 native directory position after each completed listing page. It checks directory
 change evidence around each page and verifies the preceding page on resume.
 If the native cursor is rejected, Sietch abandons the pending traversal and
 uses the portable reader on the next scan. Writable volumes still require
 the final directory evidence pass in one cycle.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
+
+Linux can checkpoint final validation on Btrfs snapshot roots mounted read-only
+without nested mounts. The kernel must identify a read-only snapshot with a
+stable UUID, tree ID and generation before earlier validation pages can be reused.
+[Btrfs subvolumes and snapshots](https://btrfs.readthedocs.io/en/latest/Subvolumes.html)
 
 On bounded scans, native enumeration uses the remaining scan time. Manual
 scans without a cycle limit use a 20-second timeout per native listing.

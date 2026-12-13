@@ -18,7 +18,11 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW for each supported ABI.
     DARWIN_APFS("System", "__getdirentries64", 0x01100100),
     LINUX_EXT4_X64("c", "getdents64", 0x000B0000),
-    LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000);
+    LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_BTRFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_BTRFS_ARM64("c", "getdents64", 0x0008C000);
+
+    val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
 
     companion object {
         fun forFilesystem(os: String, filesystem: String, architecture: String): DirectoryPageBackend? =
@@ -26,6 +30,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os.startsWith("Mac") && filesystem == "apfs" -> DARWIN_APFS
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
+                os == "Linux" && filesystem == "btrfs" && architecture in setOf("amd64", "x86_64") -> LINUX_BTRFS_X64
+                os == "Linux" && filesystem == "btrfs" && architecture in setOf("aarch64", "arm64") -> LINUX_BTRFS_ARM64
                 else -> null
             }
     }
@@ -40,6 +46,28 @@ internal class NativeDirectoryPages private constructor(
 ) : AutoCloseable {
     private val buffer = Memory(8192)
     private val base = Memory(Long.SIZE_BYTES.toLong())
+
+    fun btrfsSnapshotIdentity(): String? {
+        if (!backend.isBtrfs) return null
+        val ioctl = try {
+            NativeLibrary.getInstance(backend.library).getFunction("ioctl")
+        } catch (_: UnsatisfiedLinkError) {
+            return null
+        }
+        // BTRFS_IOC_GET_SUBVOL_INFO returns the 504-byte Linux 64-bit UAPI record.
+        Memory(504).use { info ->
+            info.clear()
+            if (ioctl.invokeInt(arrayOf(descriptor, 0x81f8943cL, info)) != 0) return null
+            // GET_SUBVOL_INFO reports the root item flags, not SUBVOL_GETFLAGS.
+            if (info.getLong(288) and 1L == 0L) return null
+            val uuid = info.getByteArray(296, 16)
+            val parent = info.getByteArray(312, 16)
+            if (uuid.all { it == 0.toByte() } || parent.all { it == 0.toByte() }) return null
+            return listOf(
+                HexFormat.of().formatHex(uuid), info.getLong(0), info.getLong(280), info.getLong(344),
+            ).joinToString("/")
+        }
+    }
 
     fun read(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
         if (offset < 0 || seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset) {

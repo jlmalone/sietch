@@ -225,7 +225,16 @@ private data class PublicationEvidence(
     val directories: List<PublicationDirectory> = emptyList(),
     val directoryEpoch: String? = null,
     val apfsSnapshot: String? = null,
+    val btrfsSnapshot: String? = null,
 ) {
+    val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot
+
+    private fun requireSnapshot(path: Path, work: ObservationWork) {
+        if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
+            btrfsSnapshot != null && mountedBtrfsSnapshot(path, work) != btrfsSnapshot
+        ) throw TraversalChanged("Snapshot identity or generation changed")
+    }
+
     fun requireTraversal(checkpoint: EnumerationCheckpoint?) {
         val epoch = directoryEpoch ?: return
         (checkpoint ?: throw TraversalChanged("Pending directory evidence is unavailable")).requireCompleteRoot(epoch)
@@ -246,9 +255,9 @@ private data class PublicationEvidence(
     ) {
         val root = checkedRoot(resolveRoot)
         val epoch = directoryEpoch
-        val snapshot = apfsSnapshot
+        val snapshot = snapshotIdentity
         val saved = if (progress != null && snapshot != null && epoch != null) {
-            if (mountedApfsSnapshot(root, work) != snapshot) throw TraversalChanged("APFS snapshot identity changed")
+            requireSnapshot(root, work)
             if (Files.isRegularFile(progress, NOFOLLOW_LINKS) && Files.size(progress) <= 16_384) {
                 readPublicationFile(progress, DirectoryValidationProgress.serializer(), work)
                     .takeIf { it.epoch == epoch && it.snapshot == snapshot }
@@ -293,9 +302,7 @@ private data class PublicationEvidence(
                     for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
                 }
                 if (progress != null && epoch != null && snapshot != null) {
-                    if (mountedApfsSnapshot(checkedRoot(resolveRoot), work) != snapshot) {
-                        throw TraversalChanged("APFS snapshot identity changed during directory validation")
-                    }
+                    requireSnapshot(checkedRoot(resolveRoot), work)
                     replaceObservation(progress, Json.encodeToString(
                         DirectoryValidationProgress.serializer(), DirectoryValidationProgress(epoch, snapshot, page.last().path),
                     ))
@@ -312,9 +319,7 @@ private data class PublicationEvidence(
             if (workersStarted) workers.shutdownNow()
         }
         val finalRoot = checkedRoot(resolveRoot)
-        if (snapshot != null && mountedApfsSnapshot(finalRoot, work) != snapshot) {
-            throw TraversalChanged("APFS snapshot identity changed")
-        }
+        requireSnapshot(finalRoot, work)
         work.check()
     }
 }
@@ -645,7 +650,7 @@ private fun <T : Any> observeRootResult(
                     ).let { result ->
                         freshTraversal = !result.resumedTraversal
                         when {
-                            result.unchanged && freshTraversal && result.evidence.apfsSnapshot == null -> {
+                            result.unchanged && freshTraversal && result.evidence.snapshotIdentity == null -> {
                                 result.evidence.validate(resolveRoot, work, enumeration)
                                 val summary = requireNotNull(base)
                                 PublicationResult(summary, resultOf(summary) { requireNotNull(previous) })
@@ -780,6 +785,7 @@ private fun collectObservation(
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
+    val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity)) null else {
         val filesystem = if (snapshot != null) "apfs" else runCatching { Files.getFileStore(root).type() }.getOrDefault("")
@@ -787,6 +793,7 @@ private fun collectObservation(
     }
     val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
         (snapshot?.let { "/apfs-$it" } ?: "") +
+        (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
         when (pageBackend) {
             DirectoryPageBackend.DARWIN_APFS -> "/darwin-pages"
             null -> ""
@@ -894,6 +901,7 @@ private fun collectObservation(
         directories = if (epoch == null) directories.values.map { it.evidence } else emptyList(),
         directoryEpoch = epoch?.started,
         apfsSnapshot = snapshot,
+        btrfsSnapshot = btrfsSnapshot,
     )
 
     work.check()
@@ -915,6 +923,32 @@ private fun collectObservation(
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
+
+private fun mountedBtrfsSnapshot(path: Path, work: ObservationWork): String? {
+    if (System.getProperty("os.name") != "Linux") return null
+    work.check()
+    val identity = try {
+        val store = Files.getFileStore(path)
+        if (store.type() != "btrfs" || !store.isReadOnly) return null
+        val backend = DirectoryPageBackend.forFilesystem("Linux", "btrfs", System.getProperty("os.arch")) ?: return null
+        val mountTableLimit = 512 * 1024
+        val mounts = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { it.readNBytes(mountTableLimit + 1) }
+        if (mounts.size > mountTableLimit) return null
+        val root = path.toRealPath().toString()
+            .replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+        val descendants = root.trimEnd('/') + "/"
+        val mountPoints = mounts.decodeToString(throwOnInvalidSequence = true).lineSequence()
+            .filter { it.isNotEmpty() }.map { it.split(' ', limit = 6).getOrNull(4) ?: throw IOException("Invalid mount table") }
+        if (mountPoints.any { it != root && it.startsWith(descendants) }) return null
+        NativeDirectoryPages.open(path, backend)?.use { it.btrfsSnapshotIdentity() }
+    } catch (_: IOException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    work.check()
+    return identity
+}
 
 private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     if (!System.getProperty("os.name").startsWith("Mac")) return null
