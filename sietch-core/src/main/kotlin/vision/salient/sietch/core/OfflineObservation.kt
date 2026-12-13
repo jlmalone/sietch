@@ -155,6 +155,8 @@ private class ObservationCheckpoint(private val path: Path) {
 }
 
 private class ObservationBudgetReached(message: String, cause: IOException? = null) : IOException(message, cause)
+private class StagedFilesChanged : IOException("Staged catalog files changed before publication")
+private class StagedCatalogRebuild : IOException("The completed traversal is saved for catalog assembly in the next cycle")
 
 private class ObservationWork(private val limits: ObservationLimits?, val state: Path) {
     private val started = System.nanoTime()
@@ -471,6 +473,16 @@ private class PublicationFiles(state: Path) {
         Files.deleteIfExists(fileIndex)
         Files.deleteIfExists(observation)
         Files.deleteIfExists(commit)
+    }
+
+    fun discardStagedOutput() {
+        Files.deleteIfExists(assemblyCursor)
+        Files.deleteIfExists(progress)
+        Files.deleteIfExists(directoryProgress)
+        Files.deleteIfExists(fileIndex)
+        Files.deleteIfExists(observation)
+        Files.deleteIfExists(commit)
+        Files.deleteIfExists(marker)
     }
 }
 
@@ -948,7 +960,7 @@ private fun <T : Any> observeRootResult(
                     runCatching { checkpoint.discardPartial() }
                     observation.value
                 } catch (failure: Exception) {
-                    val deferred = limits != null && failure is ObservationBudgetReached
+                    val deferred = limits != null && (failure is ObservationBudgetReached || failure is StagedCatalogRebuild)
                     try {
                         if (failure is TraversalChanged || failure is NoSuchFileException || failure is SerializationException) {
                             pendingFiles.discard()
@@ -985,12 +997,21 @@ private fun <T : Any> resumePublication(
     resultOf: (ObservationSummary, () -> RootObservation) -> T,
 ): PublicationResult<T>? {
     if (Files.notExists(files.marker, NOFOLLOW_LINKS)) return null
+    fun checkStagedFiles(pending: PendingPublication) {
+        try {
+            if (pending.stagedIdentity != stagedIdentity(files.observation) ||
+                pending.fileIndexIdentity != stagedIdentity(files.fileIndex)
+            ) throw StagedFilesChanged()
+        } catch (_: NoSuchFileException) {
+            throw StagedFilesChanged()
+        }
+    }
     val candidate = try {
         if (!Files.isRegularFile(files.marker, NOFOLLOW_LINKS)) throw IOException("Invalid pending publication marker")
         val pending = readPublicationFile(files.marker, PendingPublication.serializer(), work)
         if (pending.baseRevision != base?.revision || pending.baseObservedAt != base?.observedAt ||
-            pending.baseIdentity != baseIdentity || pending.stagedIdentity != stagedIdentity(files.observation)
-        ) throw IOException("Pending observation no longer matches its base or staged file")
+            pending.baseIdentity != baseIdentity
+        ) throw IOException("Pending observation no longer matches its base")
         val summary = pending.summary
         val expectedRevision = if (pending.unchanged) base?.revision else Math.addExact(base?.revision ?: 0L, 1L)
         if (summary.originId != originId || summary.rootId != rootId || summary.revision != expectedRevision ||
@@ -998,6 +1019,7 @@ private fun <T : Any> resumePublication(
         ) throw IOException("Pending observation no longer matches its enrolled root")
         val root = pending.evidence.checkedRoot(resolveRoot)
         pending.evidence.requireTraversal(enumeration)
+        checkStagedFiles(pending)
         val value = resultOf(summary) {
             val catalog = if (pending.unchanged) current else files.observation
             readPublicationFile(catalog, RootObservation.serializer(), work).also {
@@ -1016,10 +1038,8 @@ private fun <T : Any> resumePublication(
             throw ObservationBudgetReached("Final $validationPhase reached the scan budget. $recovery", failure)
         }
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
-        if (pending.stagedIdentity != stagedIdentity(files.observation) ||
-            pending.fileIndexIdentity != stagedIdentity(files.fileIndex) ||
-            baseIdentity != liveBaseIdentity
-        ) throw IOException("Pending observation files were replaced")
+        if (baseIdentity != liveBaseIdentity) throw IOException("Published base observation was replaced")
+        checkStagedFiles(pending)
         work.check()
         if (!pending.unchanged) {
             val receipt = PublicationCommit(
@@ -1033,6 +1053,10 @@ private fun <T : Any> resumePublication(
         throw failure
     } catch (failure: Exception) {
         if (Thread.currentThread().isInterrupted) throw failure
+        if (failure is StagedFilesChanged && Files.isRegularFile(files.assembly, NOFOLLOW_LINKS)) {
+            files.discardStagedOutput()
+            throw StagedCatalogRebuild()
+        }
         if (failure is FileSystemException && (failure is AccessDeniedException ||
                 failure.reason in setOf("Permission denied", "Operation not permitted"))) throw failure
         // An invalid candidate is disposable. The previous published root
