@@ -2175,6 +2175,38 @@ private fun walkListed(
             for (child in children) visitPortableName(child, accept)
         }
     }
+    fun resumeStreaming(state: EnumerationCheckpoint) {
+        val portableEntries = state.listingPrefix(relative, native = false)?.entries ?: 0L
+        val nativeEntries = state.listingPrefix(relative, native = true)?.entries ?: 0L
+        val portableStalled = state.stalledListingPrefix(relative, native = false)
+        val nativeStalled = state.stalledListingPrefix(relative, native = true)
+        // Each reader verifies its own prefix before skipping entries.
+        val preferNative = if (portableStalled == nativeStalled) nativeEntries >= portableEntries else portableStalled
+        val tryNative = preferNative && work.canStartNativeListing()
+        if (tryNative && native) {
+            streamFind(state, path)
+            return
+        }
+        val linuxDirectory = if (tryNative) linuxFindDirectory(path) else null
+        if (linuxDirectory != null) {
+            if (linuxDirectory.fingerprint != identity ||
+                (mountScope != null && linuxDirectory.mountId.toString() != mountScope.substringAfterLast('/'))
+            ) throw DirectoryEvidenceChanged(relative)
+            try {
+                withLinuxCatalogDirectory(path, linuxDirectory) { directory ->
+                    streamFind(state, directory, linuxFind = true)
+                }
+            } catch (failure: LinuxCatalogFileChanged) {
+                throw DirectoryEvidenceChanged(relative).apply { initCause(failure) }
+            }
+        } else {
+            visitStreamedListing(state, nativeNames = false) { accept ->
+                Files.newDirectoryStream(path).use { stream ->
+                    for (child in stream) visitPortableName(child, accept)
+                }
+            }
+        }
+    }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         cached.use {
@@ -2185,8 +2217,8 @@ private fun walkListed(
         throw DirectoryEvidenceChanged(relative, "Cached listing needed by a traversal cursor is unavailable")
     } else if (pageBackend != null && enumeration != null && tryNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
-    } else if (native && work.canStartNativeListing() && enumeration?.streamsNativeListing(relative) == true) {
-        streamFind(enumeration, path)
+    } else if (enumeration?.streamsNativeListing(relative) == true) {
+        resumeStreaming(enumeration)
     } else if (native && work.canStartNativeListing()) {
         var persisted = false
         readNativeListing(path, work, captureTimedOut = {
@@ -2220,37 +2252,6 @@ private fun walkListed(
             listing.use {
                 checkDirectory()
                 visitListing(it, persisted = true)
-            }
-        }
-    } else if (enumeration?.streamsNativeListing(relative) == true) {
-        val portableEntries = enumeration.listingPrefix(relative, native = false)?.entries ?: 0L
-        val nativeEntries = enumeration.listingPrefix(relative, native = true)?.entries ?: 0L
-        val portableStalled = enumeration.stalledListingPrefix(relative, native = false)
-        val nativeStalled = enumeration.stalledListingPrefix(relative, native = true)
-        // Try a reader whose prefix has not exhausted a cycle. Each reader
-        // still verifies its own prefix before skipping any entries.
-        val preferNative = if (portableStalled == nativeStalled) nativeEntries >= portableEntries else portableStalled
-        val linuxDirectory = if (preferNative && work.canStartNativeListing()) {
-            linuxFindDirectory(path)
-        } else null
-        if (linuxDirectory != null) {
-            if (linuxDirectory.fingerprint != identity ||
-                (mountScope != null && linuxDirectory.mountId.toString() != mountScope.substringAfterLast('/'))
-            ) throw DirectoryEvidenceChanged(relative)
-            try {
-                withLinuxCatalogDirectory(path, linuxDirectory) { directory ->
-                    streamFind(enumeration, directory, linuxFind = true)
-                }
-            } catch (failure: LinuxCatalogFileChanged) {
-                throw DirectoryEvidenceChanged(relative).apply { initCause(failure) }
-            }
-        } else {
-            visitStreamedListing(enumeration, nativeNames = false) { accept ->
-                Files.newDirectoryStream(path).use { stream ->
-                    for (child in stream) {
-                        visitPortableName(child, accept)
-                    }
-                }
             }
         }
     } else {
