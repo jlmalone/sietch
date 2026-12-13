@@ -924,22 +924,26 @@ private fun requireKnownFilesAccountedFor(
         val parent = requireNotNull(path.parent)
         val rules = SietchIgnoreChain.create()
         var directory = root
+        var lastVerifiedDirectory: String? = null
         while (true) {
             val relativeDirectory = root.relativize(directory).toString()
             val localRules = if (verifiedRules.containsKey(directory)) {
                 verifiedRules[directory]
             } else {
                 if (attributes(directory)?.isDirectory != true) {
-                    if (directory != root && checkpoint.hasCompleteDirectory(root.relativize(directory.parent).toString())) {
+                    if (lastVerifiedDirectory != null) {
                         return@visitOmittedPublishedPaths relativeDirectory
                     }
-                    break
+                    throw TraversalChanged("Enrolled root is unavailable during omission verification")
                 }
+                val expected = checkpoint.completeDirectoryEvidence(relativeDirectory)
+                    ?: throw DirectoryEvidenceChanged(
+                        lastVerifiedDirectory ?: "", "Listing omitted an existing directory needed to verify prior files",
+                    )
                 val metadata = changeIndicators(directory)
                 if (!matchesScopedMount(directory, mountScope) || metadata.device.toString() != pending.evidence.device) {
                     throw TraversalChanged("Nested mount prevents verification of an omitted file")
                 }
-                val expected = checkpoint.completeDirectoryEvidence(relativeDirectory)
                 val ignoreFile = directory.resolve(".sietchignore")
                 val indicators = ignoreIndicators(ignoreFile, mountScope, relativeDirectory)
                 val bytes = indicators?.let {
@@ -947,18 +951,17 @@ private fun requireKnownFilesAccountedFor(
                     readIgnoreRuleBytes(ignoreFile, it, mountScope, relativeDirectory, work)
                 }
                 val parsed = bytes?.let { SietchIgnore.parse(it.inputStream().bufferedReader().use { reader -> reader.readLines() }) }
-                if (expected != null) {
-                    val digest = if (indicators != null && bytes != null) ignoreEvidence(indicators, bytes) else null
-                    if (expected.fingerprint != metadata.fingerprint || expected.ignoreFingerprint != digest) {
-                        throw DirectoryEvidenceChanged(relativeDirectory)
-                    }
-                    if (bytes == null || bytes.size <= 16 * 1024) {
-                        if (verifiedRules.size == 32) verifiedRules.remove(verifiedRules.keys.first())
-                        verifiedRules[directory] = parsed
-                    }
+                val digest = if (indicators != null && bytes != null) ignoreEvidence(indicators, bytes) else null
+                if (expected.fingerprint != metadata.fingerprint || expected.ignoreFingerprint != digest) {
+                    throw DirectoryEvidenceChanged(relativeDirectory)
+                }
+                if (bytes == null || bytes.size <= 16 * 1024) {
+                    if (verifiedRules.size == 32) verifiedRules.remove(verifiedRules.keys.first())
+                    verifiedRules[directory] = parsed
                 }
                 parsed
             }
+            lastVerifiedDirectory = relativeDirectory
             localRules?.let(rules::push)
             if (directory == parent) {
                 if (!rules.isIgnored(root.relativize(path)) && attributes(path)?.isRegularFile == true) {
@@ -968,10 +971,7 @@ private fun requireKnownFilesAccountedFor(
             }
             val next = directory.resolve(directory.relativize(parent).getName(0))
             if (rules.isIgnored(root.relativize(next), isDirectory = true)) {
-                if (checkpoint.hasCompleteDirectory(relativeDirectory)) {
-                    return@visitOmittedPublishedPaths root.relativize(next).toString()
-                }
-                break
+                return@visitOmittedPublishedPaths root.relativize(next).toString()
             }
             directory = next
             work.check()
