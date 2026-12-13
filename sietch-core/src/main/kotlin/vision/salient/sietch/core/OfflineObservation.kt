@@ -266,15 +266,19 @@ private class FileEvidenceChanged(val relativeFile: String) : TraversalChanged("
 
 private class FileBatchEvidenceChanged(val relativeFiles: List<String>) : TraversalChanged("Staged file evidence changed")
 
-private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception) {
+private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception): Boolean {
     when (failure) {
         is DirectoryEvidenceChanged -> repairDirectory(failure.relativeDirectory)
         is DirectoryBatchEvidenceChanged -> repairDirectories(failure.relativeDirectories)
         is FileEvidenceChanged -> repairFile(failure.relativeFile)
         is FileBatchEvidenceChanged -> repairFiles(failure.relativeFiles)
         is IncompleteTraversalEvidence -> Unit
-        else -> resetTraversal()
+        else -> {
+            resetTraversal()
+            return false
+        }
     }
+    return true
 }
 
 @Serializable
@@ -1116,11 +1120,11 @@ private fun <T : Any> observeRootResult(
                     runCatching { checkpoint.discardPartial() }
                     observation.value
                 } catch (failure: Exception) {
-                    val deferred = limits != null && (failure is ObservationBudgetReached || failure is StagedCatalogRebuild)
+                    var deferred = limits != null && (failure is ObservationBudgetReached || failure is StagedCatalogRebuild)
                     try {
                         if (failure is TraversalChanged || failure is NoSuchFileException || failure is SerializationException) {
                             pendingFiles.discard()
-                            enumeration?.invalidateEvidence(failure)
+                            if (enumeration?.invalidateEvidence(failure) == true) deferred = true
                         }
                         checkpoint.flush()
                         enumeration?.flush()

@@ -115,6 +115,9 @@ Sietch repeats the preceding-page check whenever it reopens a descriptor.
 If a native cursor is rejected, Sietch repairs that directory subtree and
 uses streaming enumeration there on retry. Writable volumes still require
 the final directory evidence pass in one cycle.
+When a file or directory evidence change queues a scoped repair,
+`observe` exits with status 75 so maintenance retains the continuation.
+Volume access failures remain separate.
 
 When the portable reader or macOS command-line fallback finishes
 capturing a large directory, Sietch can retain completed spools for
