@@ -182,12 +182,11 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
 
     fun nativeListingMillis(): Long {
         check()
-        val budget = limits ?: return 20_000
-        val remaining = TimeUnit.SECONDS.toNanos(budget.seconds) - (System.nanoTime() - started)
-        return TimeUnit.NANOSECONDS.toMillis(remaining).coerceIn(1, 20_000)
+        if (limits == null) return 20_000
+        return TimeUnit.NANOSECONDS.toMillis(remainingScanNanos()).coerceAtLeast(1)
     }
 
-    fun remainingValidationNanos(): Long {
+    fun remainingScanNanos(): Long {
         check()
         val budget = limits ?: return Long.MAX_VALUE
         return (TimeUnit.SECONDS.toNanos(budget.seconds) - (System.nanoTime() - started)).coerceAtLeast(1)
@@ -255,7 +254,7 @@ private data class PublicationEvidence(
                         for (index in worker until directories.size step 4) validateDirectory(directories[index])
                     }
                 }
-                for (task in tasks) task.get(work.remainingValidationNanos(), TimeUnit.NANOSECONDS)
+                for (task in tasks) task.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
             } catch (_: TimeoutException) {
                 throw ObservationBudgetReached("Directory validation time budget exhausted")
             } catch (failure: ExecutionException) {
@@ -1098,16 +1097,17 @@ private fun readNativeListing(
 }
 
 private fun <T> withNativeListing(path: Path, work: ObservationWork, read: (InputStream) -> T): T {
-    val listingMillis = work.nativeListingMillis()
+    work.check()
     val process = ProcessBuilder(
         "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
     ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
     val timer = Timer(true)
-    timer.schedule(object : TimerTask() {
-        override fun run() { process.destroyForcibly() }
-    }, listingMillis)
     try {
+        timer.schedule(object : TimerTask() {
+            override fun run() { process.destroyForcibly() }
+        }, work.nativeListingMillis())
         val result = process.inputStream.use(read)
+        work.check()
         if (!process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
             process.exitValue() != 0
         )

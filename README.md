@@ -61,6 +61,8 @@ If a listing exceeds cache capacity, that directory still uses a streaming
 walk. Native macOS listings stream the spool prefix and remaining entries
 together when the spool fills. Completed child subtrees remain reusable.
 An uncached directory still needs a complete enumeration before publication.
+On bounded scans, native enumeration uses the remaining scan time. Manual
+scans without a cycle limit use a 20-second timeout per native listing.
 
 After traversal, Sietch assembles the candidate from ordered database pages.
 It checkpoints how much of the observation and validation index is durable,
