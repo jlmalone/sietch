@@ -73,6 +73,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_repair (id INTEGER PRIMARY KEY, path TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS published_mount_scope (id INTEGER PRIMARY KEY, scope TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS published_scan_cache_cleanup (id INTEGER PRIMARY KEY)")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -160,6 +161,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     data class TraversalEpoch(val started: String, val resumed: Boolean)
 
     fun beginTraversal(base: String, started: String, check: () -> Unit): TraversalEpoch {
+        val cleanPublishedScan = connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT 1 FROM published_scan_cache_cleanup WHERE id=1").use { it.next() }
+        }
+        if (cleanPublishedScan) {
+            for (table in listOf("visited_entries", "observed_files")) clearRowsInBatches(table, check)
+            connection.createStatement().use { it.executeUpdate("DELETE FROM published_scan_cache_cleanup") }
+            connection.commit()
+        }
         val saved = connection.createStatement().use {
             it.executeQuery("SELECT base, started FROM traversal_epoch WHERE id=1").use { rows ->
                 if (rows.next()) rows.getString(1) to rows.getString(2) else null
@@ -173,14 +182,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         // Invalidate the old epoch before deleting its rows. A budget stop
         // leaves only disposable rows, and the next cycle resumes clearing them.
         for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", workingTable)) {
-            do {
-                check()
-                val deleted = connection.createStatement().use {
-                    it.executeUpdate("DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table LIMIT 2048)")
-                }
-                connection.commit()
-                pending = 0
-            } while (deleted > 0)
+            clearRowsInBatches(table, check)
         }
         connection.prepareStatement("INSERT INTO traversal_epoch(id, base, started) VALUES (1, ?, ?)").use {
             it.setString(1, base)
@@ -189,6 +191,17 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
         pending++
         return TraversalEpoch(started, resumed = false)
+    }
+
+    private fun clearRowsInBatches(table: String, check: () -> Unit) {
+        do {
+            check()
+            val deleted = connection.createStatement().use {
+                it.executeUpdate("DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table LIMIT 2048)")
+            }
+            connection.commit()
+            pending = 0
+        } while (deleted > 0)
     }
 
     fun enterDirectory(evidence: PublicationDirectory): TraversalDirectory {
@@ -733,8 +746,9 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         // Keep only used, complete listings. Future walks still validate each
         // cached directory identity and visit all listed children.
         connection.createStatement().use {
-            it.executeUpdate("DELETE FROM visited_entries")
-            it.executeUpdate("DELETE FROM observed_files")
+            // Retire discovery rows within future scan budgets. They must be gone
+            // before a new traversal starts, but do not gate publication.
+            it.executeUpdate("INSERT OR IGNORE INTO published_scan_cache_cleanup(id) VALUES (1)")
             if (pruneListings) {
                 it.executeUpdate("DELETE FROM native_listings WHERE path NOT IN (SELECT path FROM used_listings)")
                 it.executeUpdate("DELETE FROM large_listing_pages WHERE path NOT IN (SELECT path FROM used_listings)")
