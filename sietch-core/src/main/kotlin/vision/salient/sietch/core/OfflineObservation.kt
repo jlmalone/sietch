@@ -475,6 +475,42 @@ private class PublicationFiles(state: Path) {
 }
 
 private const val MAX_PUBLICATION_FILE_RECORD = 1024 * 1024
+private const val BINARY_FILE_RECORD_HEADER = Long.SIZE_BYTES + Int.SIZE_BYTES
+
+private fun DataOutputStream.writePublicationFileRecord(file: ObservedFile) {
+    val path = file.relativePath.encodeToByteArray()
+    val fingerprint = file.fingerprint.encodeToByteArray()
+    val bytes = BINARY_FILE_RECORD_HEADER.toLong() + path.size + fingerprint.size
+    if (bytes > MAX_PUBLICATION_FILE_RECORD || path.isEmpty() || fingerprint.isEmpty() || file.size < 0) {
+        throw TraversalChanged("Invalid staged catalog assembly row")
+    }
+    // Positive lengths identify legacy JSON records. A resumed assembly can
+    // append binary records without rewriting its existing index prefix.
+    writeInt(-bytes.toInt())
+    writeLong(file.size)
+    writeInt(path.size)
+    write(path)
+    write(fingerprint)
+}
+
+private fun decodePublicationFileRecord(bytes: ByteArray, binary: Boolean): PublicationFile {
+    if (!binary) {
+        return Json.decodeFromString(PublicationFile.serializer(), bytes.decodeToString(throwOnInvalidSequence = true))
+    }
+    if (bytes.size <= BINARY_FILE_RECORD_HEADER) throw IOException("Invalid binary file evidence record")
+    val record = ByteBuffer.wrap(bytes)
+    val size = record.long
+    val pathLength = record.int
+    if (size < 0 || pathLength <= 0 || pathLength >= record.remaining()) {
+        throw IOException("Invalid binary file evidence record")
+    }
+    val fingerprintStart = BINARY_FILE_RECORD_HEADER + pathLength
+    return PublicationFile(
+        bytes.decodeToString(BINARY_FILE_RECORD_HEADER, fingerprintStart, throwOnInvalidSequence = true),
+        size,
+        bytes.decodeToString(fingerprintStart, bytes.size, throwOnInvalidSequence = true),
+    )
+}
 private const val CATALOG_ASSEMBLY_CHECKPOINT_ROWS = 4096
 
 private fun assemblyFileKey(path: Path): String {
@@ -527,17 +563,14 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
                     if (page.isEmpty()) throw TraversalChanged("Catalog assembly is missing staged rows")
                     for (file in page) {
                         work.check()
-                        val record = PublicationFile(file.relativePath, file.size, file.fingerprint)
-                        val bytes = Json.encodeToString(PublicationFile.serializer(), record).encodeToByteArray()
-                        if (bytes.size > MAX_PUBLICATION_FILE_RECORD || cursor.rows >= seed.fileCount) {
+                        if (cursor.rows >= seed.fileCount) {
                             throw TraversalChanged("Invalid staged catalog assembly row")
                         }
                         if (!seed.unchanged) {
                             if (cursor.rows > 0) output.write(','.code)
                             output.write(Json.encodeToString(ObservedFile.serializer(), file).encodeToByteArray())
                         }
-                        records.writeInt(bytes.size)
-                        records.write(bytes)
+                        records.writePublicationFileRecord(file)
                         cursor = cursor.copy(rows = cursor.rows + 1, lastPath = file.relativePath)
                     }
                     if (cursor.rows - persistedRows >= CATALOG_ASSEMBLY_CHECKPOINT_ROWS) persist()
@@ -622,14 +655,18 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                     var offset = cursor.offset
                     val batch = List(count) {
                         work.entry(directory = false, charge = resumable)
-                        val length = input.readInt()
-                        if (length !in 1..MAX_PUBLICATION_FILE_RECORD || size - offset < Int.SIZE_BYTES + length) {
+                        val encodedLength = input.readInt()
+                        if (encodedLength == 0 || encodedLength !in -MAX_PUBLICATION_FILE_RECORD..MAX_PUBLICATION_FILE_RECORD) {
+                            throw IOException("Invalid pending observation file record")
+                        }
+                        val length = kotlin.math.abs(encodedLength)
+                        if (size - offset < Int.SIZE_BYTES + length) {
                             throw IOException("Invalid pending observation file record")
                         }
                         val bytes = ByteArray(length)
                         input.readFully(bytes)
                         offset += Int.SIZE_BYTES + length
-                        Json.decodeFromString(PublicationFile.serializer(), bytes.decodeToString(throwOnInvalidSequence = true))
+                        decodePublicationFileRecord(bytes, binary = encodedLength < 0)
                     }
                     if (workers == null) {
                         validateFile(batch.single())
