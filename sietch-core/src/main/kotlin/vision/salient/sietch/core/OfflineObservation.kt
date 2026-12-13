@@ -500,8 +500,10 @@ private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpo
                         if (bytes.size > MAX_PUBLICATION_FILE_RECORD || cursor.rows >= seed.fileCount) {
                             throw TraversalChanged("Invalid staged catalog assembly row")
                         }
-                        if (cursor.rows > 0) output.write(','.code)
-                        output.write(Json.encodeToString(ObservedFile.serializer(), file).encodeToByteArray())
+                        if (!seed.unchanged) {
+                            if (cursor.rows > 0) output.write(','.code)
+                            output.write(Json.encodeToString(ObservedFile.serializer(), file).encodeToByteArray())
+                        }
                         records.writeInt(bytes.size)
                         records.write(bytes)
                         cursor = cursor.copy(rows = cursor.rows + 1, lastPath = file.relativePath)
@@ -904,7 +906,8 @@ private fun <T : Any> resumePublication(
         val root = pending.evidence.checkedRoot(resolveRoot)
         pending.evidence.requireTraversal(enumeration)
         val value = resultOf(summary) {
-            readPublicationFile(files.observation, RootObservation.serializer(), work).also {
+            val catalog = if (pending.unchanged) current else files.observation
+            readPublicationFile(catalog, RootObservation.serializer(), work).also {
                 if (it.summary() != summary) throw IOException("Pending observation does not match its summary")
             }
         }
