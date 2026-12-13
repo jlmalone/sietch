@@ -191,6 +191,14 @@ position. An empty read counts as completion only at the exact directory
 size. Final publication validation still has to complete in one cycle.
 [Linux CramFS directory iterator](https://github.com/torvalds/linux/blob/v6.12/fs/cramfs/inode.c#L647)
 
+Sietch can also resume a read-only Linux QNX4 directory on a uniquely
+identified mount. A block read failure can yield an empty result before
+the end, so Sietch requires the exact on-disk directory size at completion.
+Linux JFS does not supply this evidence: it can return its terminal cookie
+after a failed index or page read.
+[Linux QNX4 directory iterator](https://github.com/torvalds/linux/blob/v6.12/fs/qnx4/dir.c#L17)
+[Linux JFS directory iterator](https://github.com/torvalds/linux/blob/v6.12/fs/jfs/jfs_dtree.c#L2758)
+
 Linux UDF and ROMFS continue to use portable listing. UDF can reread the
 directory from the beginning in the kernel after reopening or seeking.
 ROMFS can report an empty read after a device error, so an empty read
