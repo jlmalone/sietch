@@ -1180,8 +1180,6 @@ private fun <T : Any> resumePublication(
         if (summary.originId != originId || summary.rootId != rootId || summary.revision != expectedRevision ||
             summary.fileCount < 0 || (pending.unchanged && summary != base)
         ) throw IOException("Pending observation no longer matches its enrolled root")
-        val root = pending.evidence.checkedRoot(resolveRoot)
-        pending.evidence.requireSnapshot(root, work)
         pending.evidence.requireTraversal(enumeration)
         checkStagedFiles(pending)
         val value = resultOf(summary) {
@@ -1194,8 +1192,9 @@ private fun <T : Any> resumePublication(
         var validationPhase = "file metadata validation"
         try {
             // Full-result callers can spend time decoding the candidate.
-            // Reconfirm the snapshot before using any retained file checks.
-            if (pending.evidence.snapshotIdentity != null) pending.evidence.requireSnapshot(root, work)
+            // Establish root and snapshot identity immediately before file checks.
+            val root = pending.evidence.checkedRoot(resolveRoot)
+            pending.evidence.requireSnapshot(root, work)
             validatePendingFiles(pending, files, root, work)
             validationPhase = "directory and ignore-rule validation"
             pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
