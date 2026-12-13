@@ -108,6 +108,9 @@ catalog until the selected snapshot validates.
 On macOS APFS roots and Linux ext4 or Btrfs roots on x86-64 or arm64, Sietch can save the
 native directory position after each completed listing page. It checks directory
 change evidence around each page and verifies the preceding page on resume.
+If the cycle stops midway through a native page, Sietch retains the
+completed child position. On resume it rereads that page and only skips
+those children when the full page matches the checkpoint.
 If the native cursor is rejected, Sietch abandons the pending traversal and
 uses the portable reader on the next scan. Writable volumes still require
 the final directory evidence pass in one cycle.

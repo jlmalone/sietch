@@ -53,6 +53,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     path TEXT PRIMARY KEY, start INTEGER NOT NULL, next INTEGER NOT NULL, digest TEXT NOT NULL
                 )
             """.trimIndent())
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_native_page_progress (
+                    path TEXT PRIMARY KEY, start INTEGER NOT NULL, next INTEGER NOT NULL,
+                    digest TEXT NOT NULL, completed INTEGER NOT NULL
+                )
+            """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_streaming_listings (path TEXT PRIMARY KEY)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
@@ -265,6 +271,31 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(4, cursor.digest)
             it.executeUpdate()
         }
+        deleteListing(path, "traversal_native_page_progress")
+        if (++pending >= 256) flush()
+    }
+
+    data class NativePageProgress(val cursor: NativeDirectoryCursor, val completed: Int)
+
+    fun nativePageProgress(path: String): NativePageProgress? =
+        connection.prepareStatement("SELECT start, next, digest, completed FROM traversal_native_page_progress WHERE path=?").use {
+            it.setString(1, path)
+            it.executeQuery().use { row ->
+                if (row.next()) NativePageProgress(
+                    NativeDirectoryCursor(row.getLong(1), row.getLong(2), row.getString(3)), row.getInt(4),
+                ) else null
+            }
+        }
+
+    fun saveNativePageProgress(path: String, cursor: NativeDirectoryCursor, completed: Int) {
+        connection.prepareStatement("INSERT OR REPLACE INTO traversal_native_page_progress VALUES (?,?,?,?,?)").use {
+            it.setString(1, path)
+            it.setLong(2, cursor.start)
+            it.setLong(3, cursor.next)
+            it.setString(4, cursor.digest)
+            it.setInt(5, completed)
+            it.executeUpdate()
+        }
         if (++pending >= 256) flush()
     }
 
@@ -286,7 +317,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     private fun prefixTable(native: Boolean) = if (native) "traversal_native_stream_prefixes" else "traversal_portable_prefixes"
 
     private fun traversalTables() = listOf(
-        "traversal_directories", "traversal_native_positions", "traversal_streaming_listings",
+        "traversal_directories", "traversal_native_positions", "traversal_native_page_progress", "traversal_streaming_listings",
         prefixTable(false), prefixTable(true), workingTable,
     )
 
@@ -519,6 +550,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 rewind.setString(1, ancestor)
                 rewind.executeUpdate()
                 deleteListing(ancestor, "traversal_native_positions")
+                deleteListing(ancestor, "traversal_native_page_progress")
                 deleteListing(ancestor, prefixTable(false))
                 deleteListing(ancestor, prefixTable(true))
                 if (ancestor.isEmpty()) break

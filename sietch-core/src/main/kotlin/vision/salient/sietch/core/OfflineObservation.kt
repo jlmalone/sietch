@@ -1759,6 +1759,7 @@ private fun walkListed(
     fun walkNativePages(state: EnumerationCheckpoint, backend: DirectoryPageBackend): Boolean {
         val saved = state.nativePosition(relative)
         var cursor = saved
+        var partial = state.nativePageProgress(relative)
         while (true) {
             work.check()
             checkDirectory()
@@ -1770,7 +1771,7 @@ private fun walkListed(
             }
             val reader = NativeDirectoryPages.open(path, backend)
             if (reader == null) {
-                if (cursor != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
+                if (cursor != null || partial != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
                 return false
             }
             val pages = reader.use {
@@ -1793,13 +1794,37 @@ private fun walkListed(
                     }
                 }
             }
-            if (pages.isEmpty()) return true
+            if (pages.isEmpty()) {
+                if (partial != null) throw NativeCursorUnavailable("Partial native directory page is missing")
+                return true
+            }
             for ((position, names) in pages) {
                 work.check()
-                for (name in names) walkChild(path.resolve(name), uncached = true)
+                val savedPartial = partial
+                if (savedPartial != null &&
+                    (savedPartial.cursor != position || savedPartial.completed !in 1..names.size)
+                ) throw NativeCursorUnavailable("Partial native directory page no longer matches its checkpoint")
+                var completed = savedPartial?.completed ?: 0
+                var checkpointed = completed
+                fun savePageProgress() {
+                    checkDirectory()
+                    state.saveNativePageProgress(relative, position, completed)
+                    checkpointed = completed
+                }
+                try {
+                    while (completed < names.size) {
+                        walkChild(path.resolve(names[completed]), uncached = true)
+                        completed++
+                        if (completed - checkpointed >= 32 && completed < names.size) savePageProgress()
+                    }
+                } catch (failure: ObservationBudgetReached) {
+                    if (completed > checkpointed) savePageProgress()
+                    throw failure
+                }
                 checkDirectory()
                 state.advanceNativePosition(relative, position)
                 cursor = position
+                partial = null
             }
         }
     }
