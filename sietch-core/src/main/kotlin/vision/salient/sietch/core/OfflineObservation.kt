@@ -293,6 +293,14 @@ private data class PublicationEvidence(
         ) throw TraversalChanged("Snapshot identity or generation changed")
     }
 
+    private fun requireApfsAttachment(path: Path) {
+        val expected = apfsSnapshot?.substringAfter('/', "") ?: return
+        val mount = darwinSnapshotMount(path)
+        if (mount == null || apfsAttachmentIdentity(mount) != expected) {
+            throw TraversalChanged("APFS snapshot attachment changed during validation")
+        }
+    }
+
     fun requireTraversal(checkpoint: EnumerationCheckpoint?) {
         val epoch = directoryEpoch ?: return
         (checkpoint ?: throw TraversalChanged("Pending directory evidence is unavailable")).requireCompleteRoot(epoch)
@@ -368,6 +376,7 @@ private data class PublicationEvidence(
             work.check()
             val path = publicationPath(root, directory.path)
             try {
+                requireApfsAttachment(path)
                 val scoped = if (mountScope != null) linuxScopedMetadata(path, directory = true) else null
                 val matched = scoped != null && scoped.mountId.toString() == mountScope?.substringAfterLast('/') &&
                     scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
@@ -379,6 +388,7 @@ private data class PublicationEvidence(
                 if (actualIgnore != directory.ignoreFingerprint ||
                     actualIgnore != null && !matchesScopedMount(ignoreFile, mountScope)
                 ) throw DirectoryEvidenceChanged(directory.path)
+                if (actualIgnore != null) requireApfsAttachment(ignoreFile)
             } catch (_: NoSuchFileException) {
                 throw DirectoryEvidenceChanged(directory.path)
             } catch (_: UnsupportedObservationEntry) {
@@ -438,7 +448,14 @@ private data class PublicationEvidence(
                     if (changed.isNotEmpty()) throw DirectoryBatchEvidenceChanged(changed)
                 }
                 if (progress != null && epoch != null && snapshot != null) {
-                    requireSnapshot(checkedRoot(resolveRoot), work)
+                    if (apfsSnapshot == null) {
+                        requireSnapshot(checkedRoot(resolveRoot), work)
+                    } else {
+                        // The full UUID lookup gates resume and publication. Between
+                        // those checks, confirm the attachment of every directory
+                        // and the root without running diskutil for each page.
+                        requireApfsAttachment(checkedRoot { root })
+                    }
                     saveProgress(page.last().path, pageSize)
                     savedPage = true
                 }
@@ -1440,7 +1457,7 @@ private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
         if (darwinSnapshotMount(path) != mount || !darwinHasNoNestedMounts(path.toRealPath())) return null
         // Bind retained validation to the observed snapshot attachment as
         // well as its UUID. Older UUID-only candidates must be rebuilt.
-        "${UUID.fromString(uuid)}/${mount.filesystemId}/${mount.source}/${mount.mountPoint}"
+        "${UUID.fromString(uuid)}/${apfsAttachmentIdentity(mount)}"
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: InterruptedException) {
@@ -1452,6 +1469,9 @@ private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     work.check()
     return snapshot
 }
+
+private fun apfsAttachmentIdentity(mount: DarwinSnapshotMount): String =
+    "${mount.filesystemId}/${mount.source}/${mount.mountPoint}"
 
 private fun mountedSnapshotUuid(work: ObservationWork, mount: DarwinSnapshotMount): String? {
     val parent = Regex("/dev/(disk[0-9]+s[0-9]+)").matchEntire(mount.source.substringAfterLast('@'))?.groupValues?.get(1)
