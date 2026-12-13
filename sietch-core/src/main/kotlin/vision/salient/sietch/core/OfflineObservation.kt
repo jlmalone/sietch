@@ -1137,6 +1137,7 @@ private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork)
     val maximum = 512 * 1024
     val source = try {
         if (linuxMountScope(path) != scope) return null
+        val mountInfoId = linuxMountInfoId(path)?.toString() ?: return null
         val bytes = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { it.readNBytes(maximum + 1) }
         if (bytes.size > maximum) return null
         val root = path.toRealPath().toString()
@@ -1148,7 +1149,8 @@ private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork)
             val fields = halves.first().split(' ', limit = 7)
             val mount = fields.getOrNull(4) ?: return null
             if (mount.startsWith(descendants)) return null
-            if (mount != root) continue
+            if (fields[0] != mountInfoId) continue
+            if (mount != root) return null
             val filesystem = halves.getOrNull(1)?.split(' ', limit = 3) ?: return null
             val name = filesystem.getOrNull(1) ?: return null
             if (snapshot != null || fields[3] != "/" || fields.getOrNull(5)?.split(',')?.contains("ro") != true ||
@@ -1156,14 +1158,14 @@ private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork)
             ) return null
             snapshot = name
         }
-        snapshot?.takeIf { linuxMountScope(path) == scope }
+        snapshot?.takeIf { linuxMountInfoId(path)?.toString() == mountInfoId && linuxMountScope(path) == scope }
     } catch (_: IOException) {
         null
     } catch (_: IllegalArgumentException) {
         null
     }
     work.check()
-    return source?.let { "$scope/$it" }
+    return source?.let { "visible-v1/$scope/$it" }
 }
 
 private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {

@@ -48,18 +48,21 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     }
 }
 
-internal fun uniqueLinuxMountId(path: Path): Long? {
+internal fun uniqueLinuxMountId(path: Path): Long? = linuxStatxMountId(path, 0x4000)
+
+internal fun linuxMountInfoId(path: Path): Long? = linuxStatxMountId(path, 0x1000)
+
+private fun linuxStatxMountId(path: Path, requestedId: Int): Long? {
     val statx = try {
         NativeLibrary.getInstance("c").getFunction("statx")
     } catch (_: UnsatisfiedLinkError) {
         return null
     }
-    val uniqueMountId = 0x4000
     return Memory(256).use { stat ->
         stat.clear()
-        // AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_MNT_ID_UNIQUE.
-        if (statx.invokeInt(arrayOf(-100, path.toString(), 0x100, uniqueMountId, stat)) != 0 ||
-            stat.getInt(0) and uniqueMountId == 0
+        // AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_MNT_ID or STATX_MNT_ID_UNIQUE.
+        if (statx.invokeInt(arrayOf(-100, path.toString(), 0x100, requestedId, stat)) != 0 ||
+            stat.getInt(0) and requestedId == 0
         ) null else stat.getLong(0x90).takeIf { it > 0 }
     }
 }
