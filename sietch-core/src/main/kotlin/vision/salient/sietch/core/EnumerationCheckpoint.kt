@@ -213,15 +213,15 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         if (++pending >= 256) flush()
     }
 
-    fun nativePosition(path: String): DarwinDirectoryCursor? =
+    fun nativePosition(path: String): NativeDirectoryCursor? =
         connection.prepareStatement("SELECT start, next, digest FROM traversal_native_positions WHERE path=?").use {
             it.setString(1, path)
             it.executeQuery().use { rows ->
-                if (rows.next()) DarwinDirectoryCursor(rows.getLong(1), rows.getLong(2), rows.getString(3)) else null
+                if (rows.next()) NativeDirectoryCursor(rows.getLong(1), rows.getLong(2), rows.getString(3)) else null
             }
         }
 
-    fun advanceNativePosition(path: String, cursor: DarwinDirectoryCursor) {
+    fun advanceNativePosition(path: String, cursor: NativeDirectoryCursor) {
         connection.prepareStatement("""
             INSERT INTO traversal_native_positions(path, start, next, digest) VALUES (?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET start=excluded.start, next=excluded.next, digest=excluded.digest

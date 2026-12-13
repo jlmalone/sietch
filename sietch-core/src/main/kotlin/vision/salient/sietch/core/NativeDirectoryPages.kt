@@ -1,0 +1,137 @@
+package vision.salient.sietch.core
+
+import com.sun.jna.Function
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.NativeLibrary
+import java.io.IOException
+import java.nio.file.AccessDeniedException
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.HexFormat
+
+internal data class NativeDirectoryCursor(val start: Long, val next: Long, val digest: String)
+
+internal class NativeCursorUnavailable(message: String) : IOException(message)
+
+internal enum class DirectoryPageBackend(val library: String, val readSymbol: String, val openFlags: Int) {
+    // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW for each supported ABI.
+    DARWIN_APFS("System", "__getdirentries64", 0x01100100),
+    LINUX_EXT4_X64("c", "getdents64", 0x000B0000),
+    LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000);
+
+    companion object {
+        fun forFilesystem(os: String, filesystem: String, architecture: String): DirectoryPageBackend? =
+            when {
+                os.startsWith("Mac") && filesystem == "apfs" -> DARWIN_APFS
+                os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
+                os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
+                else -> null
+            }
+    }
+}
+
+internal class NativeDirectoryPages private constructor(
+    private val backend: DirectoryPageBackend,
+    private val descriptor: Int,
+    private val readEntries: Function,
+    private val seek: Function,
+    private val closeDescriptor: Function,
+) : AutoCloseable {
+    private val buffer = Memory(8192)
+    private val base = Memory(Long.SIZE_BYTES.toLong())
+
+    fun read(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
+        if (offset < 0 || seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset) {
+            throw NativeCursorUnavailable("Unable to restore native directory position")
+        }
+        buffer.clear()
+        val darwin = backend == DirectoryPageBackend.DARWIN_APFS
+        val payloadLimit = buffer.size() - if (darwin) Int.SIZE_BYTES else 0
+        val arguments = if (darwin) arrayOf(descriptor, buffer, buffer.size(), base)
+            else arrayOf(descriptor, buffer, buffer.size())
+        val count = readEntries.invokeLong(arguments)
+        if (count < 0) throw nativeDirectoryFailure(backend, "Unable to read native directory page")
+        if (count > payloadLimit) throw NativeCursorUnavailable("Invalid native directory page size")
+        if (darwin && base.getLong(0) != offset) {
+            throw NativeCursorUnavailable("Native directory page started at an unexpected position")
+        }
+        if (count == 0L) {
+            if (!darwin || buffer.getInt(payloadLimit) and 1 != 0) return null
+            throw NativeCursorUnavailable("Native directory returned no entries without confirming the end")
+        }
+        val next = seek.invokeLong(arrayOf(descriptor, 0L, 1))
+        if (next <= offset) throw NativeCursorUnavailable("Native directory position did not advance")
+        val names = mutableListOf<String>()
+        val digest = MessageDigest.getInstance("SHA-256")
+        var position = 0L
+        val nameOffset = if (darwin) 21 else 19
+        while (position < count) {
+            if (count - position <= nameOffset) throw NativeCursorUnavailable("Invalid native directory record")
+            val record = buffer.getShort(position + 16).toInt() and 0xffff
+            if (record <= nameOffset || position + record > count) throw NativeCursorUnavailable("Invalid native directory record")
+            val length = if (darwin) buffer.getShort(position + 18).toInt() and 0xffff
+                else (0 until record - nameOffset).firstOrNull { buffer.getByte(position + nameOffset + it) == 0.toByte() }
+                    ?: throw NativeCursorUnavailable("Unterminated native directory name")
+            if (length >= record - nameOffset ||
+                buffer.getByte(position + nameOffset + length) != 0.toByte()
+            ) throw IOException("Invalid native directory name")
+            if (buffer.getLong(position) != 0L) {
+                val bytes = buffer.getByteArray(position + nameOffset, length)
+                val name = bytes.decodeToString(throwOnInvalidSequence = true)
+                if (name.isEmpty() || '/' in name || '\u0000' in name) throw IOException("Invalid native directory name")
+                if (name != "." && name != "..") names.add(name)
+                digest.update(bytes)
+                digest.update(0.toByte())
+            }
+            if (!darwin && position + record == count && buffer.getLong(position + 8) != next) {
+                throw NativeCursorUnavailable("Linux directory cookie does not match the page end")
+            }
+            position += record
+        }
+        return NativeDirectoryCursor(offset, next, HexFormat.of().formatHex(digest.digest())) to names
+    }
+
+    override fun close() {
+        try {
+            closeDescriptor.invokeInt(arrayOf(descriptor))
+        } finally {
+            base.close()
+            buffer.close()
+        }
+    }
+
+    companion object {
+        fun open(path: Path, backend: DirectoryPageBackend): NativeDirectoryPages? {
+            val library = try {
+                NativeLibrary.getInstance(backend.library)
+            } catch (_: UnsatisfiedLinkError) {
+                return null
+            }
+            val functions = try {
+                listOf(backend.readSymbol, "lseek", "close", "open").map(library::getFunction)
+            } catch (_: UnsatisfiedLinkError) {
+                return null
+            }
+            val (read, seek, close, open) = functions
+            val descriptor = open.invokeInt(arrayOf(path.toString(), backend.openFlags))
+            if (descriptor < 0) throw nativeDirectoryFailure(backend, "Unable to open native directory", path)
+            try {
+                return NativeDirectoryPages(backend, descriptor, read, seek, close)
+            } catch (error: Throwable) {
+                close.invokeInt(arrayOf(descriptor))
+                throw error
+            }
+        }
+    }
+}
+
+private fun nativeDirectoryFailure(backend: DirectoryPageBackend, message: String, path: Path? = null): IOException =
+    when (val error = Native.getLastError()) {
+        1, 13 -> AccessDeniedException(path?.toString(), null, message)
+        else -> {
+            val unsupported = if (backend == DirectoryPageBackend.DARWIN_APFS) setOf(22, 45, 78) else setOf(22, 38, 95)
+            if (error in unsupported) NativeCursorUnavailable("$message (errno $error)")
+            else IOException("$message (errno $error)")
+        }
+    }

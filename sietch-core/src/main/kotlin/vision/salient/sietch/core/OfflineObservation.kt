@@ -781,12 +781,17 @@ private fun collectObservation(
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
-    val darwinPages = enumeration != null && System.getProperty("os.name").startsWith("Mac") &&
-        !enumeration.rejectedNativeCursor(rootIdentity) &&
-        (snapshot != null || runCatching { Files.getFileStore(root).type() == "apfs" }.getOrDefault(false))
+    val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity)) null else {
+        val filesystem = if (snapshot != null) "apfs" else runCatching { Files.getFileStore(root).type() }.getOrDefault("")
+        DirectoryPageBackend.forFilesystem(System.getProperty("os.name"), filesystem, System.getProperty("os.arch"))
+    }
     val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
         (snapshot?.let { "/apfs-$it" } ?: "") +
-        (if (darwinPages) "/darwin-pages" else "")
+        when (pageBackend) {
+            DirectoryPageBackend.DARWIN_APFS -> "/darwin-pages"
+            null -> ""
+            else -> "/${pageBackend.name}"
+        }
     val epoch = enumeration?.beginTraversal(base, started.toString(), work::check)
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
@@ -868,9 +873,9 @@ private fun collectObservation(
     }
     try {
         if (useNative || enumeration != null) {
-            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, darwinPages)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, pageBackend)
         } else Files.walkFileTree(root, visitor)
-    } catch (failure: DarwinCursorUnavailable) {
+    } catch (failure: NativeCursorUnavailable) {
         enumeration?.rejectNativeCursor(rootIdentity)
         throw TraversalChanged("Native directory cursor rejected for this root: ${failure.message}")
     } catch (failure: FileSystemException) {
@@ -968,7 +973,7 @@ private fun walkListed(
     directories: Map<Path, EnumerationCheckpoint.TraversalDirectory>,
     native: Boolean,
     resumed: Boolean,
-    darwinPages: Boolean,
+    pageBackend: DirectoryPageBackend?,
 ) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -993,7 +998,7 @@ private fun walkListed(
             work.entry(directory = false, charge = false)
             return
         }
-        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, darwinPages)
+        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, pageBackend)
     }
     fun checkDirectory() {
         if (changeIndicators(path).fingerprint != identity) throw TraversalChanged("Directory changed during enumeration")
@@ -1004,20 +1009,20 @@ private fun walkListed(
             if (persisted) enumeration?.advanceDirectory(relative, end)
         }
     }
-    fun walkDarwinPages(state: EnumerationCheckpoint): Boolean {
+    fun walkNativePages(state: EnumerationCheckpoint, backend: DirectoryPageBackend): Boolean {
         val saved = state.nativePosition(relative)
         var cursor = saved
         do {
             work.check()
             checkDirectory()
-            val reader = DarwinDirectoryPages.open(path)
+            val reader = NativeDirectoryPages.open(path, backend)
             if (reader == null) {
-                if (cursor != null) throw DarwinCursorUnavailable("Native directory cursor is no longer supported")
+                if (cursor != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
                 return false
             }
             val page = reader.use {
                 if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
-                    throw DarwinCursorUnavailable("Native directory continuation no longer matches its preceding page")
+                    throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
                 it.read(cursor?.next ?: 0L)
             } ?: return true
@@ -1035,7 +1040,7 @@ private fun walkListed(
         }
     } else if (checkpoint.offset != 0L) {
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
-    } else if (darwinPages && enumeration != null && walkDarwinPages(enumeration)) {
+    } else if (pageBackend != null && enumeration != null && walkNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native) {
         var persisted = false
