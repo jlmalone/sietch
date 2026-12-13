@@ -979,6 +979,7 @@ private fun <T : Any> observeRootResult(
             val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
             enumeration.use checkpointUse@ {
                 try {
+                    enumeration?.reapUnreferencedListingSpools(work::check)
                     Files.newDirectoryStream(state, "directory-listing-*.tmp").use { abandoned ->
                         for (path in abandoned) {
                             work.check()

@@ -117,8 +117,8 @@ uses streaming enumeration there on retry. Writable volumes still require
 the final directory evidence pass in one cycle.
 
 When the portable reader or macOS command-line fallback finishes
-capturing a large directory, Sietch
-can retain one completed spool of up to 64 MiB per enrolled root.
+capturing a large directory, Sietch can retain completed spools for
+multiple directories within a shared 64 MiB limit per enrolled root.
 Traversal can resume from the saved byte position without copying the
 completed listing into SQLite. The spool is discarded if its evidence
 changes or traversal finishes. A listing that cannot reach end of

@@ -11,10 +11,11 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.UUID
 
 /** Private entry-budget progress. Every entry is still revisited and validated before publication. */
 internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
-    private val completedSpool = path.toAbsolutePath().resolveSibling("completed-directory-listing.spool")
+    private val spoolDirectory = path.toAbsolutePath().parent
 
     init {
         val ownerOnly = PosixFilePermissions.fromString("rw-------")
@@ -43,6 +44,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 CREATE TABLE IF NOT EXISTS completed_listing_spool (
                     id INTEGER PRIMARY KEY, path TEXT NOT NULL, identity TEXT NOT NULL,
                     bytes INTEGER NOT NULL, file_identity TEXT NOT NULL
+                )
+            """.trimIndent())
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS completed_listing_spools (
+                    path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL,
+                    file_identity TEXT NOT NULL, file_name TEXT NOT NULL UNIQUE
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS checkpoint_root (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
@@ -151,9 +158,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 it.executeUpdate("DELETE FROM checkpoint_root")
                 it.executeUpdate("DELETE FROM used_listings")
                 it.executeUpdate("DELETE FROM completed_listing_spool")
+                it.executeUpdate("DELETE FROM completed_listing_spools")
             }
             connection.commit()
-            Files.deleteIfExists(completedSpool)
+            reapUnreferencedListingSpools(check)
             pending = 0
             boundRoot = null
             listingBytes = null
@@ -374,17 +382,9 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(1, path)
             if (it.executeUpdate() != 1) throw IOException("Directory checkpoint is missing")
         }
-        val released = connection.prepareStatement("DELETE FROM completed_listing_spool WHERE id=1 AND path=?").use {
-            it.setString(1, path)
-            it.executeUpdate() != 0
-        }
-        if (released) {
-            pending++
-            flush()
-            Files.deleteIfExists(completedSpool)
-        } else if (++pending >= 256) {
-            flush()
-        }
+        pending++
+        discardCompletedSpool(path)
+        if (pending >= 256) flush()
     }
 
     private val stageFile = connection.prepareStatement("""
@@ -549,13 +549,11 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private fun repairSubtree(path: String, check: () -> Unit) {
-        val spoolOwner = connection.createStatement().use {
-            it.executeQuery("SELECT path FROM completed_listing_spool WHERE id=1").use { rows ->
-                if (rows.next()) rows.getString(1) else null
+        for (spool in completedSpools()) {
+            if (path.isEmpty() || spool.path == path || spool.path.startsWith("$path/")) {
+                check()
+                discardCompletedSpool(spool.path)
             }
-        }
-        if (spoolOwner != null && (path.isEmpty() || spoolOwner == path || spoolOwner.startsWith("$path/"))) {
-            discardCompletedSpool(spoolOwner)
         }
         for (table in traversalTables()) {
             // Streaming preference is a retry decision, independent of the
@@ -605,19 +603,16 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     fun listing(path: String, identity: String): InputStream? {
-        val spool = connection.prepareStatement("SELECT bytes,file_identity FROM completed_listing_spool WHERE id=1 AND path=? AND identity=?").use {
-            it.setString(1, path)
-            it.setString(2, identity)
-            it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) to rows.getString(2) else null }
-        }
+        val spool = completedSpools(path).firstOrNull { it.identity == identity }
         if (spool != null) {
-            if (spool.first !in 1..LISTING_LIMIT || !Files.isRegularFile(completedSpool, NOFOLLOW_LINKS) ||
-                Files.size(completedSpool) != spool.first || stagedIdentity(completedSpool) != spool.second
+            val file = listingSpoolPath(spool.fileName)
+            if (spool.bytes !in 1..LISTING_LIMIT || !Files.isRegularFile(file, NOFOLLOW_LINKS) ||
+                Files.size(file) != spool.bytes || stagedIdentity(file) != spool.fileIdentity
             ) {
                 discardCompletedSpool(path)
                 throw DirectoryEvidenceChanged(path)
             }
-            return Files.newInputStream(completedSpool, NOFOLLOW_LINKS)
+            return Files.newInputStream(file, NOFOLLOW_LINKS)
         }
         val small = connection.prepareStatement("SELECT listing FROM native_listings WHERE path = ? AND identity = ?").use {
             it.setString(1, path)
@@ -693,20 +688,18 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun recordCompletedSpool(path: String, identity: String, size: Long, install: (Path) -> Unit): Boolean {
         if (size !in 1..LISTING_LIMIT) return false
-        val owner = connection.createStatement().use {
-            it.executeQuery("SELECT path FROM completed_listing_spool WHERE id=1").use { rows ->
-                if (rows.next()) rows.getString(1) else null
-            }
-        }
-        if (owner != null && owner != path) return false
-        if (owner == path) discardCompletedSpool(path)
-        install(completedSpool)
-        require(Files.size(completedSpool) == size) { "Incomplete directory spool" }
-        connection.prepareStatement("INSERT INTO completed_listing_spool VALUES (1,?,?,?,?)").use {
+        val existing = completedSpools()
+        if (existing.filterNot { it.path == path }.sumOf { it.bytes } > LISTING_LIMIT - size) return false
+        if (existing.any { it.path == path }) discardCompletedSpool(path)
+        val file = listingSpoolPath("completed-directory-listing-${UUID.randomUUID()}.spool")
+        install(file)
+        require(Files.size(file) == size) { "Incomplete directory spool" }
+        connection.prepareStatement("INSERT INTO completed_listing_spools VALUES (?,?,?,?,?)").use {
             it.setString(1, path)
             it.setString(2, identity)
             it.setLong(3, size)
-            it.setString(4, stagedIdentity(completedSpool))
+            it.setString(4, stagedIdentity(file))
+            it.setString(5, file.fileName.toString())
             it.executeUpdate()
         }
         pending++
@@ -714,14 +707,63 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         return true
     }
 
+    private data class CompletedSpool(
+        val path: String, val identity: String, val bytes: Long, val fileIdentity: String, val fileName: String,
+    )
+
+    private fun completedSpools(path: String? = null): List<CompletedSpool> {
+        val filter = if (path != null) "WHERE path=?" else ""
+        return connection.prepareStatement("""
+            SELECT path,identity,bytes,file_identity,file_name FROM completed_listing_spools $filter
+            UNION ALL
+            SELECT path,identity,bytes,file_identity,'completed-directory-listing.spool' FROM completed_listing_spool $filter
+        """.trimIndent()).use { statement ->
+            if (path != null) {
+                statement.setString(1, path)
+                statement.setString(2, path)
+            }
+            statement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add(CompletedSpool(
+                        rows.getString(1), rows.getString(2), rows.getLong(3), rows.getString(4), rows.getString(5),
+                    ))
+                }
+            }
+        }
+    }
+
+    private fun listingSpoolPath(name: String): Path {
+        require(name == "completed-directory-listing.spool" || COMPLETED_SPOOL_NAME.matches(name)) {
+            "Invalid completed listing spool name"
+        }
+        return spoolDirectory.resolve(name)
+    }
+
+    fun reapUnreferencedListingSpools(check: () -> Unit) {
+        val referenced = completedSpools().map { it.fileName }.toSet()
+        Files.newDirectoryStream(spoolDirectory, "completed-directory-listing*.spool").use { files ->
+            for (file in files) {
+                check()
+                val name = file.fileName.toString()
+                if ((name == "completed-directory-listing.spool" || COMPLETED_SPOOL_NAME.matches(name)) &&
+                    name !in referenced && Files.isRegularFile(file, NOFOLLOW_LINKS)
+                ) Files.deleteIfExists(file)
+            }
+        }
+    }
+
     private fun discardCompletedSpool(path: String) {
-        connection.prepareStatement("DELETE FROM completed_listing_spool WHERE id=1 AND path=?").use {
-            it.setString(1, path)
-            it.executeUpdate()
+        val owned = completedSpools(path)
+        if (owned.isEmpty()) return
+        for (table in listOf("completed_listing_spool", "completed_listing_spools")) {
+            connection.prepareStatement("DELETE FROM $table WHERE path=?").use {
+                it.setString(1, path)
+                it.executeUpdate()
+            }
         }
         pending++
         flush()
-        Files.deleteIfExists(completedSpool)
+        owned.forEach { Files.deleteIfExists(listingSpoolPath(it.fileName)) }
     }
 
     private fun listingTotalAfterReplacement(path: String, size: Long): Long {
@@ -965,5 +1007,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     private companion object {
         const val PAGE_BYTES = 64 * 1024
         const val LISTING_LIMIT = 64L * 1024 * 1024
+        val COMPLETED_SPOOL_NAME = Regex("completed-directory-listing-[a-f0-9-]{36}\\.spool")
     }
 }
