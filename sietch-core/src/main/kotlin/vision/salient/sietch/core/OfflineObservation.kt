@@ -1327,7 +1327,11 @@ private fun readDiskutilProperties(work: ObservationWork, vararg arguments: Stri
         }, TimeUnit.NANOSECONDS.toMillis(work.remainingScanNanos()).coerceIn(1, 2_000))
         val maximum = 256 * 1024
         val bytes = process.inputStream.use { it.readNBytes(maximum + 1) }
-        if (bytes.size > maximum || !process.waitFor(100, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
+        work.check()
+        val waitMillis = TimeUnit.NANOSECONDS.toMillis(work.remainingScanNanos()).coerceIn(1, 100)
+        val completed = bytes.size <= maximum && process.waitFor(waitMillis, TimeUnit.MILLISECONDS)
+        work.check()
+        if (!completed || process.exitValue() != 0) return null
         val factory = DocumentBuilderFactory.newInstance().apply {
             setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
             setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
@@ -1335,7 +1339,14 @@ private fun readDiskutilProperties(work: ObservationWork, vararg arguments: Stri
             setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
         }
         val document = factory.newDocumentBuilder().parse(bytes.inputStream())
+        work.check()
         return document.documentElement.plistChildren("dict").singleOrNull()
+    } catch (failure: IOException) {
+        if (failure is ObservationBudgetReached) throw failure
+        // A timer closing the process stream at the cycle deadline must not
+        // look like a snapshot replacement and discard validated progress.
+        work.check()
+        throw failure
     } finally {
         timer.cancel()
         if (process.isAlive) process.destroyForcibly()
