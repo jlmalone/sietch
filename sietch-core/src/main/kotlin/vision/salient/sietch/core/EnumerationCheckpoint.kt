@@ -798,7 +798,7 @@ internal class EnumerationCheckpoint(
                     checkpoint(ancestor)
                 }
                 listingBytes = null
-                rewindAncestors(firstAncestor, listingTables, ::checkpoint, check)
+                rewindAncestors(firstAncestor, listingTables, ::checkpoint, check = check)
             }
             connection.prepareStatement("DELETE FROM traversal_repair_rewind WHERE id=?").use {
                 it.setLong(1, id)
