@@ -114,7 +114,9 @@ private fun linuxStatxMountId(path: Path, requestedId: Int): Long? {
     }
 }
 
-internal data class LinuxScopedMetadata(val mountId: Long, val device: Long, val size: Long, val fingerprint: String)
+internal data class LinuxScopedMetadata(
+    val mountId: Long, val device: Long, val size: Long, val fingerprint: String, val verity: Boolean,
+)
 
 internal fun linuxScopedMetadata(path: Path, directory: Boolean = false): LinuxScopedMetadata? {
     val statx = linuxStatx ?: return null
@@ -145,7 +147,9 @@ internal fun linuxScopedMetadata(path: Path, directory: Boolean = false): LinuxS
         val mountId = stat.getLong(0x90)
         val size = stat.getLong(0x28)
         if (mountId <= 0 || size < 0) return null
-        LinuxScopedMetadata(mountId, device, size, "$device:${stat.getLong(0x20)}:$ctime:$mtime")
+        val verityFlag = 0x00100000L // STATX_ATTR_VERITY
+        val verity = stat.getLong(0x38) and stat.getLong(0x08) and verityFlag != 0L
+        LinuxScopedMetadata(mountId, device, size, "$device:${stat.getLong(0x20)}:$ctime:$mtime", verity)
     }
 }
 

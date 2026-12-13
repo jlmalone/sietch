@@ -49,6 +49,7 @@ private data class Enrollment(
     val zfsSnapshot: String? = null,
     val zfsSnapshotGuid: String? = null,
     val zfsDatasetGuid: String? = null,
+    val requireVerityFiles: Boolean = false,
 )
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
@@ -79,6 +80,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         UUID.fromString(enrollment.rootId)
         val os = System.getProperty("os.name")
         val linux = os == "Linux"
+        require(!enrollment.requireVerityFiles || linux) { "Sealed file validation requires Linux" }
         enrollment.snapshotUuid?.let { uuid ->
             require(os.startsWith("Mac") && isCanonicalUuid(uuid) && enrollment.mountPath != null) {
                 "An APFS snapshot enrollment requires its UUID and mounted path on macOS"
@@ -189,7 +191,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         apfsHead?.let { selectSnapshotSeriesHead(state, "apfs-series", it) }
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
-            ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
+            ObservationLimits(maxSeconds, maxEntries, maxHashBytes, enrollment.requireVerityFiles),
             { metrics ->
                 echo("Scan directories=${metrics.directories} entries=${metrics.entries} " +
                     "bytesHashed=${metrics.bytesHashed} elapsedMs=${metrics.elapsedMillis}", err = true)

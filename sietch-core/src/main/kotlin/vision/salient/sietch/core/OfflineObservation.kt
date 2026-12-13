@@ -78,7 +78,9 @@ data class ObservationSummary(
 private fun RootObservation.summary(fileCount: Int = files.size) =
     ObservationSummary(originId, rootId, revision, observedAt, fileCount)
 
-data class ObservationLimits(val seconds: Long, val entries: Long, val bytesHashed: Long) {
+data class ObservationLimits(
+    val seconds: Long, val entries: Long, val bytesHashed: Long, val requireVerityFiles: Boolean = false,
+) {
     init {
         require(seconds in 1..3600 && entries > 0 && bytesHashed >= 0)
     }
@@ -175,6 +177,7 @@ private class StagedFilesChanged : IOException("Staged catalog files changed bef
 private class StagedCatalogRebuild : IOException("The completed traversal is saved for catalog assembly in the next cycle")
 
 private class ObservationWork(private val limits: ObservationLimits?, val state: Path) {
+    val requireVerityFiles: Boolean get() = limits?.requireVerityFiles == true
     private val started = System.nanoTime()
     private var directories = 0L
     private var entries = 0L
@@ -285,6 +288,7 @@ private data class PublicationEvidence(
     val darwinFatMountIdentity: String? = null,
     val fileBoundaryChecked: Boolean = false,
     val darwinHfsMountIdentity: String? = null,
+    val requireVerityFiles: Boolean = false,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
     val snapshotKind: ObservationSourceKind? get() = when {
@@ -293,7 +297,7 @@ private data class PublicationEvidence(
         zfsSnapshot != null -> ObservationSourceKind.ZFS_SNAPSHOT
         else -> null
     }
-    val hashCacheScope: String? get() = mountScope
+    val hashCacheScope: String? get() = mountScope?.let { scopedHashIdentity(it, requireVerityFiles) }
         ?: darwinNtfsMountIdentity?.let { "darwin-ntfs/$it" }
         ?: darwinFatMountIdentity?.let { "darwin-msdos/$it" }
         ?: darwinHfsMountIdentity?.let { "darwin-hfs/$it" }
@@ -344,6 +348,11 @@ private data class PublicationEvidence(
         val path = publicationPath(root, file.path)
         requireApfsAttachment(path)
         val parent = file.path.substringBeforeLast('/', "")
+        if (requireVerityFiles) {
+            val scoped = checkedVerityFile(path, device, requireNotNull(mountScope))
+            if (scoped.fingerprint != file.fingerprint || scoped.size != file.size) throw FileEvidenceChanged(file.path)
+            return
+        }
         if (mountScope != null) {
             val scoped = linuxScopedMetadata(path)
             if (scoped != null) {
@@ -727,7 +736,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
     if (fileCount < 0 || pending.fileIndexIdentity != stagedIdentity(files.fileIndex)) {
         throw IOException("Pending observation file index changed")
     }
-    val resumable = pending.evidence.snapshotIdentity != null
+    val resumable = pending.evidence.snapshotIdentity != null || pending.evidence.requireVerityFiles
     val start = if (resumable && Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
         readPublicationFile(files.progress, PublicationProgress.serializer(), work)
             .takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
@@ -1003,7 +1012,9 @@ private fun <T : Any> observeRootResult(
                             seed.baseIdentity != currentIdentity ||
                             seed.header.originId != originId || seed.header.rootId != rootId
                         ) throw TraversalChanged("Catalog assembly no longer matches the enrolled root or base revision")
-                        if (!seed.evidence.fileBoundaryChecked) throw TraversalChanged("Recollect catalog filesystem evidence")
+                        if (!seed.evidence.fileBoundaryChecked || seed.evidence.requireVerityFiles != work.requireVerityFiles) {
+                            throw TraversalChanged("Recollect catalog filesystem evidence")
+                        }
                         seed.evidence.requireSnapshot(seed.evidence.checkedRoot(resolveRoot), work)
                         assembleCatalog(pendingFiles, seed, enumeration, work)
                     }
@@ -1114,7 +1125,9 @@ private fun <T : Any> resumePublication(
     val candidate = try {
         if (!Files.isRegularFile(files.marker, NOFOLLOW_LINKS)) throw IOException("Invalid pending publication marker")
         val pending = readPublicationFile(files.marker, PendingPublication.serializer(), work)
-        if (!pending.evidence.fileBoundaryChecked) throw TraversalChanged("Recollect catalog filesystem evidence")
+        if (!pending.evidence.fileBoundaryChecked || pending.evidence.requireVerityFiles != work.requireVerityFiles) {
+            throw TraversalChanged("Recollect catalog filesystem evidence")
+        }
         if (pending.baseRevision != base?.revision || pending.baseObservedAt != base?.observedAt ||
             pending.baseIdentity != baseIdentity
         ) throw IOException("Pending observation no longer matches its base")
@@ -1143,8 +1156,11 @@ private fun <T : Any> resumePublication(
             validationPhase = "directory and ignore-rule validation"
             pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
         } catch (failure: ObservationBudgetReached) {
-            val recovery = if (mutable) "The staged catalog is preserved and the live checks restart next cycle"
-                else "The staged catalog and last confirmed snapshot checks are preserved"
+            val recovery = when {
+                pending.evidence.requireVerityFiles -> "Sealed file checks are preserved and live directory checks restart next cycle"
+                mutable -> "The staged catalog is preserved and the live checks restart next cycle"
+                else -> "The staged catalog and last confirmed snapshot checks are preserved"
+            }
             throw ObservationBudgetReached("Final $validationPhase reached the scan budget. $recovery", failure)
         }
         val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
@@ -1206,7 +1222,10 @@ private fun collectObservation(
     val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("ext2", "hfsplus", "vfat", "msdos", "ntfs3")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
-    val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "tmpfs", "xfs") ||
+    if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
+        throw IOException("Sealed file validation requires a supported Linux fs-verity filesystem")
+    }
+    val requiresMountScope = work.requireVerityFiles || os == "Linux" && filesystem in setOf("exfat", "tmpfs", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
     val detectedScope = if (requiresMountScope || os == "Linux" && filesystem in setOf("btrfs", "zfs")) {
         linuxMountScope(root)
@@ -1216,7 +1235,9 @@ private fun collectObservation(
         mountedBtrfsSnapshot(root, detectedScope, work)?.identity
     } else null
     val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null || btrfsSnapshot != null }
-    val hashCacheScope = mountScope ?: darwinMount?.let { "darwin-$filesystem/$it" }
+    if (work.requireVerityFiles && mountScope == null) throw IOException("Sealed file validation requires a unique Linux mount ID")
+    val hashCacheScope = mountScope?.let { scopedHashIdentity(it, work.requireVerityFiles) }
+        ?: darwinMount?.let { "darwin-$filesystem/$it" }
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "") +
         (darwinMount?.let { "/darwin-$filesystem/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
@@ -1230,6 +1251,7 @@ private fun collectObservation(
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
     }
     val base = "v4/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
+        (if (work.requireVerityFiles) "/verity-files" else "") +
         (snapshot?.let { "/apfs-$it" } ?: "") +
         (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
         (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
@@ -1312,8 +1334,12 @@ private fun collectObservation(
             ) return FileVisitResult.CONTINUE
 
             val path = relative.toString()
-            val expected = changeIndicators(file, regularOnly = true)
-            if (expected.device != device || !matchesScopedMount(file, mountScope)) {
+            val expected = if (work.requireVerityFiles) {
+                checkedVerityFile(file, device.toString(), requireNotNull(mountScope)).let {
+                    ChangeIndicators(it.fingerprint, it.size, it.device)
+                }
+            } else changeIndicators(file, regularOnly = true)
+            if (expected.device != device || !work.requireVerityFiles && !matchesScopedMount(file, mountScope)) {
                 throw IOException("Nested mount prevents complete enumeration")
             }
             val (fingerprint, size) = expected
@@ -1365,6 +1391,7 @@ private fun collectObservation(
         darwinFatMountIdentity = darwinMount.takeIf { filesystem == "msdos" },
         darwinHfsMountIdentity = darwinMount.takeIf { filesystem == "hfs" },
         fileBoundaryChecked = true,
+        requireVerityFiles = work.requireVerityFiles,
     )
 
     work.check()
@@ -1386,6 +1413,19 @@ private fun collectObservation(
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
+
+private fun scopedHashIdentity(mountScope: String, requireVerityFiles: Boolean) =
+    if (requireVerityFiles) "verity-files/$mountScope" else mountScope
+
+private fun checkedVerityFile(path: Path, device: String, scope: String): LinuxScopedMetadata {
+    val metadata = linuxScopedMetadata(path)
+        ?: throw IOException("Sealed file validation could not read scoped kernel metadata")
+    if (metadata.mountId.toString() != scope.substringAfterLast('/') || metadata.device.toString() != device) {
+        throw TraversalChanged("Sealed file is outside the enrolled mount")
+    }
+    if (!metadata.verity) throw IOException("Sealed file validation requires fs-verity on every included file")
+    return metadata
+}
 
 private fun matchesScopedMount(path: Path, scope: String?): Boolean =
     scope == null || uniqueLinuxMountId(path)?.toString() == scope.substringAfterLast('/')

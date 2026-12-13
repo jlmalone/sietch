@@ -137,6 +137,16 @@ Resuming Btrfs snapshot validation requires a unique mount ID and boot
 identity. A remount or reboot requires fresh validation of the snapshot.
 Without that evidence, final validation must finish within one scan cycle.
 
+On Linux ext4, f2fs and Btrfs, an enrollment can set
+`"requireVerityFiles": true` when its included files already use
+fs-verity. Sietch checks the kernel's verity flag along with the file
+identity, size and unique mount ID. It can retain those file checks
+across cycles on the same boot and mount. Live directory membership
+and ignore rules still need a complete final pass before publication.
+An included file without fs-verity prevents publication. Sietch does
+not enable fs-verity or substitute its digest for the catalog SHA-256.
+[Linux fs-verity documentation](https://docs.kernel.org/filesystems/fsverity.html)
+
 Sietch can also resume final validation on Linux when the enrolled root is the
 root of a dedicated read-only ZFS snapshot mount, the kernel supplies a unique
 mount ID, and no nested mounts are present. A reboot or remount invalidates
