@@ -9,7 +9,7 @@ import com.github.ajalt.clikt.parameters.types.long
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
-import vision.salient.sietch.core.observeRoot
+import vision.salient.sietch.core.observeRootSummary
 import java.nio.file.Files
 import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
@@ -61,7 +61,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
-        val observation = observeRoot(
+        val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
             ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
             { metrics ->
@@ -73,7 +73,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
             root
         }
-        echo("Committed revision ${observation.revision} with ${observation.files.size} observed files")
+        echo("Committed revision ${observation.revision} with ${observation.fileCount} observed files")
     }
 }
 

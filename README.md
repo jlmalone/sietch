@@ -61,10 +61,16 @@ It checkpoints how much of the observation and validation index is durable,
 then truncates any uncommitted suffix on restart. The published JSON format
 and content revision rules remain the same.
 
+The scheduled `observe` command consumes a revision and file-count summary,
+so it can commit a validated staged file without decoding all result rows.
+The local summary is bound to the published file's identity. Full-result
+library calls still return all rows, and a new traversal can read the prior
+catalog to reuse file hashes.
+
 File byte-verification times describe when those bytes were hashed. In-place
 edits can occur after metadata checks, so transfer cleanup still requires
-independent current byte verification. Final directory and ignore checks and
-decoding the staged observation each have to fit within a cycle.
+independent current byte verification. Final directory and ignore checks
+still have to fit within a cycle.
 
 ### IPFS-Aware Indexing (New)
 
