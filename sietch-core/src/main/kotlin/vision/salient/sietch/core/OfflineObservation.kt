@@ -781,8 +781,12 @@ private fun collectObservation(
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
+    val darwinPages = enumeration != null && System.getProperty("os.name").startsWith("Mac") &&
+        !enumeration.rejectedNativeCursor(rootIdentity) &&
+        (snapshot != null || runCatching { Files.getFileStore(root).type() == "apfs" }.getOrDefault(false))
     val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
-        (snapshot?.let { "/apfs-$it" } ?: "")
+        (snapshot?.let { "/apfs-$it" } ?: "") +
+        (if (darwinPages) "/darwin-pages" else "")
     val epoch = enumeration?.beginTraversal(base, started.toString(), work::check)
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
@@ -864,8 +868,11 @@ private fun collectObservation(
     }
     try {
         if (useNative || enumeration != null) {
-            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, snapshot != null)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, darwinPages)
         } else Files.walkFileTree(root, visitor)
+    } catch (failure: DarwinCursorUnavailable) {
+        enumeration?.rejectNativeCursor(rootIdentity)
+        throw TraversalChanged("Native directory cursor rejected for this root: ${failure.message}")
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
@@ -961,7 +968,7 @@ private fun walkListed(
     directories: Map<Path, EnumerationCheckpoint.TraversalDirectory>,
     native: Boolean,
     resumed: Boolean,
-    snapshot: Boolean,
+    darwinPages: Boolean,
 ) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -986,7 +993,7 @@ private fun walkListed(
             work.entry(directory = false, charge = false)
             return
         }
-        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, snapshot)
+        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, darwinPages)
     }
     fun checkDirectory() {
         if (changeIndicators(path).fingerprint != identity) throw TraversalChanged("Directory changed during enumeration")
@@ -997,7 +1004,7 @@ private fun walkListed(
             if (persisted) enumeration?.advanceDirectory(relative, end)
         }
     }
-    fun walkSnapshotPages(state: EnumerationCheckpoint): Boolean {
+    fun walkDarwinPages(state: EnumerationCheckpoint): Boolean {
         val saved = state.nativePosition(relative)
         var cursor = saved
         do {
@@ -1005,12 +1012,12 @@ private fun walkListed(
             checkDirectory()
             val reader = DarwinDirectoryPages.open(path)
             if (reader == null) {
-                if (cursor != null) throw TraversalChanged("Native directory cursor is no longer supported")
+                if (cursor != null) throw DarwinCursorUnavailable("Native directory cursor is no longer supported")
                 return false
             }
             val page = reader.use {
                 if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
-                    throw TraversalChanged("Native directory continuation no longer matches its preceding page")
+                    throw DarwinCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
                 it.read(cursor?.next ?: 0L)
             } ?: return true
@@ -1028,7 +1035,7 @@ private fun walkListed(
         }
     } else if (checkpoint.offset != 0L) {
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
-    } else if (snapshot && enumeration != null && walkSnapshotPages(enumeration)) {
+    } else if (darwinPages && enumeration != null && walkDarwinPages(enumeration)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native) {
         var persisted = false

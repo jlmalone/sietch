@@ -78,10 +78,12 @@ final directory validation after each page. The mount must be read-only and
 `diskutil` must report the same snapshot UUID. A normal read-only volume does
 not qualify. Sietch uses an existing mount and does not create or mount snapshots.
 [APFS snapshots](https://support.apple.com/en-ca/guide/disk-utility/dskuf82354dc/mac)
-On these mounts Sietch can also save the native directory position after each
-completed listing page. It rereads the last completed page on resume and
-checks its name digest and next position. Directory completion requires a
-successful end-of-directory read.
+On macOS APFS roots, including writable volumes, Sietch can save the native
+directory position after each completed listing page. It checks directory
+change evidence around each page and verifies the preceding page on resume.
+If the native cursor is rejected, Sietch abandons the pending traversal and
+uses the portable reader on the next scan. Writable volumes still require
+the final directory evidence pass in one cycle.
 
 On bounded scans, native enumeration uses the remaining scan time. Manual
 scans without a cycle limit use a 20-second timeout per native listing.

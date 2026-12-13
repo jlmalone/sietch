@@ -35,6 +35,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS rejected_native_cursor (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listings (path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listing_pages (path TEXT NOT NULL, ordinal INTEGER NOT NULL, page BLOB NOT NULL, PRIMARY KEY(path, ordinal))")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS checkpoint_root (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
@@ -563,6 +564,23 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(1, rootIdentity)
             it.executeQuery().use { rows -> rows.next() }
         }
+
+    fun rejectedNativeCursor(rootIdentity: String): Boolean =
+        connection.prepareStatement("SELECT 1 FROM rejected_native_cursor WHERE id=1 AND identity=?").use {
+            it.setString(1, rootIdentity)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+
+    fun rejectNativeCursor(rootIdentity: String) {
+        connection.prepareStatement("""
+            INSERT INTO rejected_native_cursor(id, identity) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET identity=excluded.identity
+        """.trimIndent()).use {
+            it.setString(1, rootIdentity)
+            it.executeUpdate()
+        }
+        pending++
+    }
 
     fun rememberNative(rootIdentity: String) {
         connection.prepareStatement("""

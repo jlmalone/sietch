@@ -2,13 +2,17 @@ package vision.salient.sietch.core
 
 import com.sun.jna.Function
 import com.sun.jna.Memory
+import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import java.io.IOException
+import java.nio.file.AccessDeniedException
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.HexFormat
 
 internal data class DarwinDirectoryCursor(val start: Long, val next: Long, val digest: String)
+
+internal class DarwinCursorUnavailable(message: String) : IOException(message)
 
 internal class DarwinDirectoryPages private constructor(
     private val descriptor: Int,
@@ -21,19 +25,20 @@ internal class DarwinDirectoryPages private constructor(
 
     fun read(offset: Long): Pair<DarwinDirectoryCursor, List<String>>? {
         if (offset < 0 || seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset) {
-            throw TraversalChanged("Unable to restore native directory position")
+            throw DarwinCursorUnavailable("Unable to restore native directory position")
         }
         buffer.clear()
         val flagsOffset = buffer.size() - Int.SIZE_BYTES
         val count = readEntries.invokeLong(arrayOf(descriptor, buffer, buffer.size(), base))
-        if (count < 0 || count > flagsOffset) throw IOException("Native directory page read failed")
-        if (base.getLong(0) != offset) throw TraversalChanged("Native directory page started at an unexpected position")
+        if (count < 0) throw nativeDirectoryFailure("Unable to read native directory page")
+        if (count > flagsOffset) throw DarwinCursorUnavailable("Invalid native directory page size")
+        if (base.getLong(0) != offset) throw DarwinCursorUnavailable("Native directory page started at an unexpected position")
         if (count == 0L) {
             if (buffer.getInt(flagsOffset) and 1 != 0) return null
-            throw IOException("Native directory returned no entries without confirming the end")
+            throw DarwinCursorUnavailable("Native directory returned no entries without confirming the end")
         }
         val next = seek.invokeLong(arrayOf(descriptor, 0L, 1))
-        if (next <= offset) throw TraversalChanged("Native directory position did not advance")
+        if (next <= offset) throw DarwinCursorUnavailable("Native directory position did not advance")
         val names = mutableListOf<String>()
         val digest = MessageDigest.getInstance("SHA-256")
         var position = 0L
@@ -67,7 +72,8 @@ internal class DarwinDirectoryPages private constructor(
     }
 
     companion object {
-        private const val DIRECTORY_FLAGS = 0x00100000 or 0x01000000 or 0x00000100
+        // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW from Darwin's fcntl.h.
+        private const val DIRECTORY_FLAGS = 0x01100100
 
         fun open(path: Path): DarwinDirectoryPages? {
             val library = try {
@@ -82,7 +88,7 @@ internal class DarwinDirectoryPages private constructor(
             }
             val (read, seek, close, open) = functions
             val descriptor = open.invokeInt(arrayOf(path.toString(), DIRECTORY_FLAGS))
-            if (descriptor < 0) throw IOException("Unable to open native directory")
+            if (descriptor < 0) throw nativeDirectoryFailure("Unable to open native directory", path)
             try {
                 return DarwinDirectoryPages(descriptor, read, seek, close)
             } catch (error: Throwable) {
@@ -92,3 +98,10 @@ internal class DarwinDirectoryPages private constructor(
         }
     }
 }
+
+private fun nativeDirectoryFailure(message: String, path: Path? = null): IOException =
+    when (val error = Native.getLastError()) {
+        1, 13 -> AccessDeniedException(path?.toString(), null, message)
+        22, 45, 78 -> DarwinCursorUnavailable("$message (errno $error)")
+        else -> IOException("$message (errno $error)")
+    }
