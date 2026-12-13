@@ -2509,7 +2509,7 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         false
     }
     if (!matches() || state.listing(request.path, request.fingerprint)?.use { true } == true) {
-        state.finishPriorityCapture()
+        state.finishPriorityCapture(request.path)
         return
     }
     fun retain(spool: ListingSpool) {
@@ -2561,11 +2561,11 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
     } catch (_: ListingCaptureFull) {
         // The ordinary streaming path remains selected for this directory.
     } catch (failure: ObservationBudgetReached) {
-        // Give streaming traversal the next cycle after a full capture attempt.
-        state.finishPriorityCapture()
+        // Release this request after its attempt so other directories can advance.
+        state.finishPriorityCapture(request.path)
         throw failure
     }
-    state.finishPriorityCapture()
+    state.finishPriorityCapture(request.path)
 }
 
 private class ListingSpool(private val work: ObservationWork) : AutoCloseable {

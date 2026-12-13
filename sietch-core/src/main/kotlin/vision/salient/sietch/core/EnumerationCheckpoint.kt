@@ -81,6 +81,11 @@ internal class EnumerationCheckpoint(
                     id INTEGER PRIMARY KEY, path TEXT NOT NULL, fingerprint TEXT NOT NULL, native INTEGER NOT NULL
                 )
             """.trimIndent())
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_capture_queue (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL, native INTEGER NOT NULL
+                )
+            """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_rejected_native_directories (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
@@ -344,7 +349,10 @@ internal class EnumerationCheckpoint(
     data class PriorityCapture(val path: String, val fingerprint: String, val native: Boolean)
 
     fun requestPriorityCapture(path: String, fingerprint: String, native: Boolean) {
-        connection.prepareStatement("INSERT OR IGNORE INTO traversal_priority_capture VALUES (1,?,?,?)").use {
+        connection.prepareStatement("""
+            INSERT OR IGNORE INTO traversal_capture_queue(path,fingerprint,native)
+            SELECT ?,?,? WHERE (SELECT count(*) FROM traversal_capture_queue) < 32
+        """.trimIndent()).use {
             it.setString(1, path)
             it.setString(2, fingerprint)
             it.setInt(3, if (native) 1 else 0)
@@ -354,13 +362,23 @@ internal class EnumerationCheckpoint(
 
     fun pendingPriorityCapture(): PriorityCapture? =
         connection.createStatement().use {
-            it.executeQuery("SELECT path,fingerprint,native FROM traversal_priority_capture WHERE id=1").use { rows ->
+            it.executeQuery("""
+                SELECT path,fingerprint,native,0 AS sequence FROM traversal_priority_capture WHERE id=1
+                UNION ALL
+                SELECT path,fingerprint,native,id FROM traversal_capture_queue
+                ORDER BY sequence LIMIT 1
+            """.trimIndent()).use { rows ->
                 if (rows.next()) PriorityCapture(rows.getString(1), rows.getString(2), rows.getBoolean(3)) else null
             }
         }
 
-    fun finishPriorityCapture() {
-        connection.createStatement().use { pending += it.executeUpdate("DELETE FROM traversal_priority_capture") }
+    fun finishPriorityCapture(path: String) {
+        for (table in listOf("traversal_priority_capture", "traversal_capture_queue")) {
+            connection.prepareStatement("DELETE FROM $table WHERE path=?").use {
+                it.setString(1, path)
+                pending += it.executeUpdate()
+            }
+        }
         flush()
     }
 
@@ -387,7 +405,7 @@ internal class EnumerationCheckpoint(
     private fun traversalTables() = listOf(
         "traversal_directories", "traversal_native_positions", "traversal_native_page_progress", "traversal_streaming_listings",
         "traversal_rejected_native_directories",
-        prefixTable(false), prefixTable(true), "traversal_stalled_prefixes", workingTable,
+        prefixTable(false), prefixTable(true), "traversal_stalled_prefixes", "traversal_capture_queue", workingTable,
     )
 
     fun stalledListingPrefix(path: String, native: Boolean): Boolean =
@@ -619,6 +637,7 @@ internal class EnumerationCheckpoint(
             it.executeUpdate("DELETE FROM traversal_file_repair")
             it.executeUpdate("DELETE FROM traversal_repair_rewind")
             it.executeUpdate("DELETE FROM traversal_priority_capture")
+            it.executeUpdate("DELETE FROM traversal_capture_queue")
         }
         pending++
     }
