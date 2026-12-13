@@ -57,6 +57,61 @@ internal fun uniqueLinuxMountId(path: Path): Long? {
     }
 }
 
+internal data class DarwinSnapshotMount(val mountPoint: Path, val source: String, val filesystemId: Long)
+
+private const val DARWIN_STATFS_SIZE = 2168L
+
+internal fun darwinSnapshotMount(path: Path): DarwinSnapshotMount? {
+    val statfs = try {
+        val library = NativeLibrary.getInstance("System")
+        when (System.getProperty("os.arch")) {
+            "aarch64", "arm64" -> library.getFunction("statfs")
+            "amd64", "x86_64" -> library.getFunction("statfs\$INODE64")
+            else -> return null
+        }
+    } catch (_: UnsatisfiedLinkError) {
+        return null
+    }
+    // Darwin's 64-bit statfs ABI: f_flags, f_fstypename, f_mntonname, f_mntfromname.
+    return Memory(DARWIN_STATFS_SIZE).use { stat ->
+        stat.clear()
+        val requiredFlags = 0x40000001 // MNT_SNAPSHOT | MNT_RDONLY.
+        if (statfs.invokeInt(arrayOf(path.toString(), stat)) != 0 ||
+            stat.getInt(64) and requiredFlags != requiredFlags ||
+            stat.getString(72) != "apfs"
+        ) return null
+        val mountPoint = Path.of(stat.getString(88))
+        val source = stat.getString(1112)
+        if (!mountPoint.isAbsolute || source.isEmpty()) return null
+        DarwinSnapshotMount(mountPoint, source, stat.getLong(48))
+    }
+}
+
+internal fun darwinHasNoNestedMounts(root: Path): Boolean {
+    val getfsstat = try {
+        val library = NativeLibrary.getInstance("System")
+        when (System.getProperty("os.arch")) {
+            "aarch64", "arm64" -> library.getFunction("getfsstat")
+            "amd64", "x86_64" -> library.getFunction("getfsstat\$INODE64")
+            else -> return false
+        }
+    } catch (_: UnsatisfiedLinkError) {
+        return false
+    }
+    val nowait = 2
+    val expected = getfsstat.invokeInt(arrayOf(null, 0, nowait))
+    if (expected !in 1..256) return false
+    val capacity = expected + 1
+    return Memory(DARWIN_STATFS_SIZE * capacity).use { entries ->
+        entries.clear()
+        val count = getfsstat.invokeInt(arrayOf(entries, entries.size().toInt(), nowait))
+        count in 1 until capacity && (0 until count).none { index ->
+            val mountPoint = Path.of(entries.getString(index * DARWIN_STATFS_SIZE + 88))
+            !mountPoint.isAbsolute || mountPoint != root && mountPoint.startsWith(root)
+        }
+    }
+}
+
 internal class NativeDirectoryPages private constructor(
     private val backend: DirectoryPageBackend,
     private val descriptor: Int,

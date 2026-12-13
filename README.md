@@ -80,8 +80,9 @@ or a reliable change generation covering the enrolled tree.
 
 For an enrolled root on a mounted APFS snapshot, bounded scans can checkpoint
 final directory validation after each page. The mount must be read-only and
-`diskutil` must report the same snapshot UUID. A normal read-only volume does
-not qualify. Sietch uses an existing mount and does not create or mount snapshots.
+`diskutil` must report the same snapshot UUID for the mounted path. Sietch
+checks named APFS data mounts as well as snapshot device nodes, and rejects
+roots containing nested mounts. Sietch uses an existing mount.
 [APFS snapshots](https://support.apple.com/en-ca/guide/disk-utility/dskuf82354dc/mac)
 On macOS APFS roots and Linux ext4 or Btrfs roots on x86-64 or arm64, Sietch can save the
 native directory position after each completed listing page. It checks directory

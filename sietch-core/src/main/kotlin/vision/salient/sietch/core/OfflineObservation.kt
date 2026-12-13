@@ -990,40 +990,16 @@ private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     work.check()
     val snapshot = try {
         val store = Files.getFileStore(path)
-        val device = store.name()
-        if (!store.isReadOnly || store.type() != "apfs" || !device.matches(Regex("/dev/disk[0-9]+(?:s[0-9]+)*"))) return null
-        val process = ProcessBuilder("/usr/sbin/diskutil", "info", "-plist", device)
-            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
-        val timer = Timer(true)
-        try {
-            timer.schedule(object : TimerTask() {
-                override fun run() { process.destroyForcibly() }
-            }, TimeUnit.NANOSECONDS.toMillis(work.remainingScanNanos()).coerceIn(1, 2_000))
-            val maximum = 64 * 1024
-            val bytes = process.inputStream.use { it.readNBytes(maximum + 1) }
-            if (bytes.size > maximum || !process.waitFor(100, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
-            val factory = DocumentBuilderFactory.newInstance().apply {
-                setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
-                setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
-                setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
-                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
-            }
-            val document = factory.newDocumentBuilder().parse(bytes.inputStream())
-            val dictionary = document.documentElement.getElementsByTagName("dict").item(0) as? Element ?: return null
-            val fields = dictionary.childNodes.let { nodes ->
-                (0 until nodes.length).mapNotNull { nodes.item(it) as? Element }
-            }
-            val values = fields.chunked(2).associate { (key, value) ->
-                if (key.tagName != "key") throw IOException("Invalid snapshot property list")
-                key.textContent to value
-            }
-            if (values["APFSSnapshot"]?.tagName != "true") return null
-            val uuid = values["APFSSnapshotUUID"]?.takeIf { it.tagName == "string" }?.textContent ?: return null
-            UUID.fromString(uuid).toString()
-        } finally {
-            timer.cancel()
-            if (process.isAlive) process.destroyForcibly()
-        }
+        if (!store.isReadOnly || store.type() != "apfs") return null
+        val mount = darwinSnapshotMount(path) ?: return null
+        val info = readDiskutilProperties(work, "info", "-plist", mount.mountPoint.toString())?.plistFields()
+        val mountPoint = mount.mountPoint.toString()
+        val direct = info?.takeIf {
+            it["APFSSnapshot"]?.tagName == "true" && it["MountPoint"]?.textContent == mountPoint
+        }?.get("APFSSnapshotUUID")?.textContent
+        val uuid = direct ?: mountedSnapshotUuid(work, mount) ?: return null
+        if (darwinSnapshotMount(path) != mount || !darwinHasNoNestedMounts(path.toRealPath())) return null
+        UUID.fromString(uuid).toString()
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: InterruptedException) {
@@ -1034,6 +1010,57 @@ private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     }
     work.check()
     return snapshot
+}
+
+private fun mountedSnapshotUuid(work: ObservationWork, mount: DarwinSnapshotMount): String? {
+    val parent = Regex("/dev/(disk[0-9]+s[0-9]+)").matchEntire(mount.source.substringAfterLast('@'))?.groupValues?.get(1)
+        ?: return null
+    val name = mount.source.substringBeforeLast('@', "")
+    if (name.isEmpty()) return null
+    val inventory = readDiskutilProperties(work, "apfs", "list", "-plist")?.plistFields() ?: return null
+    return inventory["Containers"]?.plistChildren("dict").orEmpty().flatMap { container ->
+        container.plistFields()["Volumes"]?.plistChildren("dict").orEmpty()
+    }.filter { it.plistFields()["DeviceIdentifier"]?.textContent == parent }.flatMap { volume ->
+        volume.plistFields()["MountedSnapshots"]?.plistChildren("dict").orEmpty()
+    }.map { it.plistFields() }.filter {
+        it["SnapshotMountPoint"]?.textContent == mount.mountPoint.toString() && it["SnapshotName"]?.textContent == name
+    }.singleOrNull()?.get("SnapshotUUID")?.textContent
+}
+
+private fun Element.plistChildren(tag: String? = null): List<Element> =
+    (0 until childNodes.length).mapNotNull { childNodes.item(it) as? Element }
+        .filter { tag == null || it.tagName == tag }
+
+private fun Element.plistFields(): Map<String, Element> =
+    plistChildren().chunked(2).associate { (key, value) ->
+        if (key.tagName != "key") throw IOException("Invalid snapshot property list")
+        key.textContent to value
+    }
+
+private fun readDiskutilProperties(work: ObservationWork, vararg arguments: String): Element? {
+    work.check()
+    val process = ProcessBuilder(listOf("/usr/sbin/diskutil") + arguments)
+        .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+    val timer = Timer(true)
+    try {
+        timer.schedule(object : TimerTask() {
+            override fun run() { process.destroyForcibly() }
+        }, TimeUnit.NANOSECONDS.toMillis(work.remainingScanNanos()).coerceIn(1, 2_000))
+        val maximum = 256 * 1024
+        val bytes = process.inputStream.use { it.readNBytes(maximum + 1) }
+        if (bytes.size > maximum || !process.waitFor(100, TimeUnit.MILLISECONDS) || process.exitValue() != 0) return null
+        val factory = DocumentBuilderFactory.newInstance().apply {
+            setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
+            setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+            setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+            setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
+        }
+        val document = factory.newDocumentBuilder().parse(bytes.inputStream())
+        return document.documentElement.plistChildren("dict").singleOrNull()
+    } finally {
+        timer.cancel()
+        if (process.isAlive) process.destroyForcibly()
+    }
 }
 
 private fun walkListed(
