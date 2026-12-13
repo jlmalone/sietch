@@ -2086,6 +2086,33 @@ private fun walkListed(
             work.nativeListing { withNativeListing(listingPath, work, linuxFind, consume) }
         }
     }
+    fun portableName(child: Path): ByteArray {
+        val name = child.fileName.toString()
+        if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+        return name.encodeToByteArray()
+    }
+
+    fun visitPortableOverflow(input: InputStream, first: Path, children: Iterator<Path>) {
+        if (enumeration == null) {
+            visitListing(input, persisted = false)
+            walkChild(first, uncached = true)
+            for (child in children) {
+                work.check()
+                walkChild(child, uncached = true)
+            }
+            return
+        }
+        enumeration.rememberStreamingListing(relative)
+        visitStreamedListing(enumeration, nativeNames = false) { accept ->
+            visitListingRecords(input, work, offset = 0) { record, _ ->
+                accept(record, 2) {
+                    checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
+                }
+            }
+            accept(portableName(first), 0) { first }
+            for (child in children) accept(portableName(child), 0) { child }
+        }
+    }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         cached.use {
@@ -2154,9 +2181,7 @@ private fun walkListed(
             visitStreamedListing(enumeration, nativeNames = false) { accept ->
                 Files.newDirectoryStream(path).use { stream ->
                     for (child in stream) {
-                        val name = child.fileName.toString()
-                        if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
-                        accept(name.encodeToByteArray(), 0) { child }
+                        accept(portableName(child), 0) { child }
                     }
                 }
             }
@@ -2168,13 +2193,12 @@ private fun walkListed(
         var capturing = true
         try {
             Files.newDirectoryStream(path).use { stream ->
-                for (child in stream) {
+                val children = stream.iterator()
+                for (child in children) {
                     work.check()
                     val listing = buffered
                     if (listing != null || spool != null) {
-                        val name = child.fileName.toString()
-                        if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
-                        val bytes = ("./$name").encodeToByteArray() + 0.toByte()
+                        val bytes = "./".encodeToByteArray() + portableName(child) + 0.toByte()
                         if (listing != null && listing.size() + bytes.size <= MAX_DIRECTORY_LISTING_BYTES) {
                             listing.write(bytes)
                             continue
@@ -2188,7 +2212,8 @@ private fun walkListed(
                                 capturing = false
                                 spill.close()
                                 spool = null
-                                visitListing(prefix.inputStream(), persisted = false)
+                                visitPortableOverflow(prefix.inputStream(), child, children)
+                                break
                             }
                         }
                         val spill = spool
@@ -2196,9 +2221,10 @@ private fun walkListed(
                             if (spill.append(bytes)) continue
                             // An oversized directory still supports streaming traversal.
                             capturing = false
-                            visitListing(spill.rewind(), persisted = false)
+                            visitPortableOverflow(spill.rewind(), child, children)
                             spill.close()
                             spool = null
+                            break
                         }
                     }
                     walkChild(child, uncached = true)
