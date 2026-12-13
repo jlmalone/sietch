@@ -286,6 +286,12 @@ private data class PublicationEvidence(
     val fileBoundaryChecked: Boolean = false,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
+    val snapshotKind: ObservationSourceKind? get() = when {
+        apfsSnapshot != null -> ObservationSourceKind.APFS_SNAPSHOT
+        btrfsSnapshot != null -> ObservationSourceKind.BTRFS_SNAPSHOT
+        zfsSnapshot != null -> ObservationSourceKind.ZFS_SNAPSHOT
+        else -> null
+    }
     val hashCacheScope: String? get() = mountScope
         ?: darwinNtfsMountIdentity?.let { "darwin-ntfs/$it" }
         ?: darwinFatMountIdentity?.let { "darwin-msdos/$it" }
@@ -507,9 +513,13 @@ internal data class PublicationBaseline(val identity: String, val summary: Obser
 private data class PublicationCommit(
     val fileIdentity: String, val summary: ObservationSummary, val directoryEpoch: String?, val mountScope: String?,
     val validatedAt: String,
+    val snapshotKind: ObservationSourceKind? = null,
 )
 
-private data class PublicationResult<T>(val summary: ObservationSummary, val value: T, val mountScope: String? = null)
+private data class PublicationResult<T>(
+    val summary: ObservationSummary, val value: T, val mountScope: String? = null,
+    val snapshotKind: ObservationSourceKind? = null,
+)
 
 @Serializable
 private data class AssemblyCursor(
@@ -852,7 +862,7 @@ private fun recoverPublicationCommit(
         }
         if (indexAvailable) checkpoint.finishScan(currentIdentity, pruneListings = false, mountScope = receipt.mountScope)
     }
-    savePublishedObservationFreshness(work.state, currentIdentity, receipt.summary, receipt.validatedAt)
+    savePublishedObservationFreshness(work.state, currentIdentity, receipt.summary, receipt.validatedAt, receipt.snapshotKind)
     replaceObservation(work.state.resolve("scan-succeeded"), receipt.validatedAt)
     files.discard()
     return receipt.summary
@@ -1032,7 +1042,7 @@ private fun <T : Any> observeRootResult(
                     savePublicationBaseline(baselinePath, publishedIdentity, observation.summary)
                     enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal, mountScope = observation.mountScope)
                     val validatedAt = Instant.now().toString()
-                    savePublishedObservationFreshness(state, publishedIdentity, observation.summary, validatedAt)
+                    savePublishedObservationFreshness(state, publishedIdentity, observation.summary, validatedAt, observation.snapshotKind)
                     replaceObservation(state.resolve("scan-succeeded"), validatedAt)
                     pendingFiles.discard()
                     runCatching { Files.deleteIfExists(checkpointPath) }
@@ -1128,11 +1138,11 @@ private fun <T : Any> resumePublication(
         if (!pending.unchanged) {
             val receipt = PublicationCommit(
                 renameIdentity(files.observation), summary, pending.evidence.directoryEpoch, pending.evidence.hashCacheScope,
-                Instant.now().toString(),
+                Instant.now().toString(), pending.evidence.snapshotKind,
             )
             replaceObservation(files.commit, Json.encodeToString(PublicationCommit.serializer(), receipt))
         }
-        pending.unchanged to PublicationResult(summary, value, pending.evidence.hashCacheScope)
+        pending.unchanged to PublicationResult(summary, value, pending.evidence.hashCacheScope, pending.evidence.snapshotKind)
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: Exception) {

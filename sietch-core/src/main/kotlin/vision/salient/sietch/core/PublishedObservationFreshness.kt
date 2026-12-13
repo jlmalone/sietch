@@ -10,18 +10,33 @@ import java.time.Instant
 import java.time.format.DateTimeParseException
 
 @Serializable
-private data class FreshnessReceipt(val format: Int, val identity: String, val summary: ObservationSummary, val validatedAt: String)
+enum class ObservationSourceKind { APFS_SNAPSHOT, BTRFS_SNAPSHOT, ZFS_SNAPSHOT }
+
+data class PublishedObservationValidation(val validatedAt: Instant, val snapshotKind: ObservationSourceKind?)
+
+@Serializable
+private data class FreshnessReceipt(
+    val format: Int, val identity: String, val summary: ObservationSummary, val validatedAt: String,
+    val snapshotKind: ObservationSourceKind? = null,
+)
 
 private const val FRESHNESS_RECEIPT = "published-observation-freshness.json"
 private const val MAX_FRESHNESS_RECEIPT_BYTES = 4096
 
-internal fun savePublishedObservationFreshness(state: Path, identity: String, summary: ObservationSummary, validatedAt: String) {
-    val receipt = FreshnessReceipt(1, identity, summary, validatedAt)
+internal fun savePublishedObservationFreshness(
+    state: Path, identity: String, summary: ObservationSummary, validatedAt: String,
+    snapshotKind: ObservationSourceKind? = null,
+) {
+    val receipt = FreshnessReceipt(1, identity, summary, validatedAt, snapshotKind)
     replaceObservation(state.resolve(FRESHNESS_RECEIPT), Json.encodeToString(FreshnessReceipt.serializer(), receipt))
 }
 
 /** Time of the last successful validation of this exact installed observation, when recorded. */
-fun readPublishedObservationFreshness(observation: Path, expected: ObservationSummary): Instant? {
+fun readPublishedObservationFreshness(observation: Path, expected: ObservationSummary): Instant? =
+    readPublishedObservationValidation(observation, expected)?.validatedAt
+
+/** A recent validation can describe an older snapshot. Missing snapshot evidence is unknown. */
+fun readPublishedObservationValidation(observation: Path, expected: ObservationSummary): PublishedObservationValidation? {
     val receiptPath = observation.toAbsolutePath().resolveSibling(FRESHNESS_RECEIPT)
     if (!Files.isRegularFile(receiptPath, NOFOLLOW_LINKS)) return null
     return try {
@@ -34,7 +49,8 @@ fun readPublishedObservationFreshness(observation: Path, expected: ObservationSu
         if (receipt.format != 1 || receipt.summary != expected || receipt.identity != identity ||
             stagedIdentity(observation) != identity
         ) return null
-        Instant.parse(receipt.validatedAt).takeUnless { it.isAfter(Instant.now()) }
+        val validatedAt = Instant.parse(receipt.validatedAt).takeUnless { it.isAfter(Instant.now()) } ?: return null
+        PublishedObservationValidation(validatedAt, receipt.snapshotKind)
     } catch (_: IOException) {
         null
     } catch (_: IllegalArgumentException) {
