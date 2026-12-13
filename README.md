@@ -118,6 +118,11 @@ Read-only Btrfs snapshot validation also binds its saved progress to the
 mount and boot on kernels that provide a unique mount ID. A remount on those
 kernels requires fresh validation of the snapshot.
 
+Sietch can also resume final validation on Linux when the enrolled root is the
+root of a dedicated read-only ZFS snapshot mount, the kernel supplies a unique
+mount ID, and no nested mounts are present. A reboot or remount invalidates
+saved progress. Sietch does not create, mount, or retain snapshots itself.
+
 On read-only macOS NTFS mounts, native paging can use a logical directory
 position after checking that it returns the same page as the driver's tagged
 position. If the positions disagree, the next scan uses the streaming

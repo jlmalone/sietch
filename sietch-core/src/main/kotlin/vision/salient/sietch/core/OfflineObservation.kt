@@ -244,12 +244,14 @@ private data class PublicationEvidence(
     val apfsSnapshot: String? = null,
     val btrfsSnapshot: String? = null,
     val mountScope: String? = null,
+    val zfsSnapshot: String? = null,
 ) {
-    val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot
+    val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
 
     fun requireSnapshot(path: Path, work: ObservationWork) {
         if (apfsSnapshot != null && mountedApfsSnapshot(path, work) != apfsSnapshot ||
-            btrfsSnapshot != null && mountedBtrfsSnapshot(path, work) != btrfsSnapshot
+            btrfsSnapshot != null && mountedBtrfsSnapshot(path, work) != btrfsSnapshot ||
+            zfsSnapshot != null && (mountScope == null || mountedZfsSnapshot(path, mountScope, work) != zfsSnapshot)
         ) throw TraversalChanged("Snapshot identity or generation changed")
     }
 
@@ -519,6 +521,10 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
     fun validateFile(file: PublicationFile) {
         work.check()
         val path = publicationPath(root, file.path)
+        val mountScope = pending.evidence.mountScope
+        if (pending.evidence.zfsSnapshot != null && uniqueLinuxMountId(path)?.toString() != mountScope?.substringAfterLast('/')) {
+            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+        }
         val indicators = try {
             changeIndicators(path, regularOnly = true)
         } catch (_: NoSuchFileException) {
@@ -926,7 +932,9 @@ private fun collectObservation(
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
     val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs")
-    val mountScope = if (requiresMountScope) linuxMountScope(root) else null
+    val detectedScope = if (requiresMountScope || os == "Linux" && filesystem == "zfs") linuxMountScope(root) else null
+    val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
+    val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null }
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
@@ -940,6 +948,7 @@ private fun collectObservation(
     val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
         (snapshot?.let { "/apfs-$it" } ?: "") +
         (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
+        (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
         when (pageBackend) {
             DirectoryPageBackend.DARWIN_APFS -> "/darwin-pages"
             null -> ""
@@ -1054,6 +1063,7 @@ private fun collectObservation(
         apfsSnapshot = snapshot,
         btrfsSnapshot = btrfsSnapshot,
         mountScope = mountScope,
+        zfsSnapshot = zfsSnapshot,
     )
 
     work.check()
@@ -1120,6 +1130,40 @@ private fun mountedBtrfsSnapshot(path: Path, work: ObservationWork): String? {
     }
     work.check()
     return identity
+}
+
+private fun mountedZfsSnapshot(path: Path, scope: String, work: ObservationWork): String? {
+    work.check()
+    val maximum = 512 * 1024
+    val source = try {
+        if (linuxMountScope(path) != scope) return null
+        val bytes = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { it.readNBytes(maximum + 1) }
+        if (bytes.size > maximum) return null
+        val root = path.toRealPath().toString()
+            .replace("\\", "\\134").replace(" ", "\\040").replace("\t", "\\011").replace("\n", "\\012")
+        val descendants = root.trimEnd('/') + "/"
+        var snapshot: String? = null
+        for (line in bytes.decodeToString(throwOnInvalidSequence = true).lineSequence().filter(String::isNotEmpty)) {
+            val halves = line.split(" - ", limit = 2)
+            val fields = halves.first().split(' ', limit = 7)
+            val mount = fields.getOrNull(4) ?: return null
+            if (mount.startsWith(descendants)) return null
+            if (mount != root) continue
+            val filesystem = halves.getOrNull(1)?.split(' ', limit = 3) ?: return null
+            val name = filesystem.getOrNull(1) ?: return null
+            if (snapshot != null || fields[3] != "/" || fields.getOrNull(5)?.split(',')?.contains("ro") != true ||
+                filesystem[0] != "zfs" || !name.matches(Regex("[^@]+@[^@]+"))
+            ) return null
+            snapshot = name
+        }
+        snapshot?.takeIf { linuxMountScope(path) == scope }
+    } catch (_: IOException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+    work.check()
+    return source?.let { "$scope/$it" }
 }
 
 private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
