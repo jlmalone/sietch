@@ -1,6 +1,8 @@
 package vision.salient.sietch.core
 
 import kotlinx.serialization.json.Json
+import java.io.IOException
+import java.io.InputStream
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -34,6 +36,8 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_resume (id INTEGER PRIMARY KEY, root_identity TEXT NOT NULL, path TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listings (path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listing_pages (path TEXT NOT NULL, ordinal INTEGER NOT NULL, page BLOB NOT NULL, PRIMARY KEY(path, ordinal))")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -69,27 +73,89 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending++
     }
 
-    fun listing(path: String, identity: String): ByteArray? =
-        connection.prepareStatement("SELECT listing FROM native_listings WHERE path = ? AND identity = ?").use {
+    fun listing(path: String, identity: String): InputStream? {
+        val small = connection.prepareStatement("SELECT listing FROM native_listings WHERE path = ? AND identity = ?").use {
             it.setString(1, path)
             it.setString(2, identity)
             it.executeQuery().use { rows -> if (rows.next()) rows.getBytes(1) else null }
         }
+        if (small != null) return small.inputStream()
+        val bytes = connection.prepareStatement("SELECT bytes FROM large_listings WHERE path = ? AND identity = ?").use {
+            it.setString(1, path)
+            it.setString(2, identity)
+            it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else return null }
+        }
+        if (bytes !in 1..LISTING_LIMIT) throw IOException("Invalid cached directory listing size")
+        return object : InputStream() {
+            private var position = 0L
+            private var current = ByteArray(0).inputStream()
 
-    fun recordListing(path: String, identity: String, listing: ByteArray) {
+            private fun nextPage(): Boolean {
+                if (position >= bytes) return false
+                val page = connection.prepareStatement("SELECT page FROM large_listing_pages WHERE path = ? AND ordinal = ?").use {
+                    it.setString(1, path)
+                    it.setLong(2, position / PAGE_BYTES)
+                    it.executeQuery().use { rows ->
+                        if (!rows.next()) throw IOException("Cached directory listing page is missing")
+                        rows.getBytes(1)
+                    }
+                }
+                if (page.size.toLong() != minOf(PAGE_BYTES.toLong(), bytes - position)) {
+                    throw IOException("Cached directory listing page has an invalid size")
+                }
+                position += page.size
+                current = page.inputStream()
+                return true
+            }
+
+            override fun read(): Int {
+                if (current.available() == 0 && !nextPage()) return -1
+                return current.read()
+            }
+
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                java.util.Objects.checkFromIndexSize(offset, length, buffer.size)
+                if (length == 0) return 0
+                if (current.available() == 0 && !nextPage()) return -1
+                return current.read(buffer, offset, length)
+            }
+        }
+    }
+
+    private fun listingTotalAfterReplacement(path: String, size: Long): Long {
         val total = listingBytes ?: connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT coalesce(sum(length(listing)), 0) FROM native_listings").use {
+            statement.executeQuery("""
+                SELECT (SELECT coalesce(sum(length(listing)), 0) FROM native_listings) +
+                       (SELECT coalesce(sum(bytes), 0) FROM large_listings)
+            """.trimIndent()).use {
                 it.next()
                 it.getLong(1)
             }
         }
         listingBytes = total
-        val previous = connection.prepareStatement("SELECT length(listing) FROM native_listings WHERE path = ?").use {
+        val previous = connection.prepareStatement("""
+            SELECT coalesce((SELECT length(listing) FROM native_listings WHERE path = ?), 0) +
+                   coalesce((SELECT bytes FROM large_listings WHERE path = ?), 0)
+        """.trimIndent()).use {
             it.setString(1, path)
+            it.setString(2, path)
             it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else 0L }
         }
-        val updatedTotal = total - previous + listing.size
-        if (updatedTotal > 64L * 1024 * 1024) return
+        return total - previous + size
+    }
+
+    private fun deleteListing(path: String, table: String) {
+        connection.prepareStatement("DELETE FROM $table WHERE path = ?").use {
+            it.setString(1, path)
+            it.executeUpdate()
+        }
+    }
+
+    fun recordListing(path: String, identity: String, listing: ByteArray) {
+        val updatedTotal = listingTotalAfterReplacement(path, listing.size.toLong())
+        if (updatedTotal > LISTING_LIMIT) return
+        deleteListing(path, "large_listing_pages")
+        deleteListing(path, "large_listings")
         connection.prepareStatement("""
             INSERT INTO native_listings(path, identity, listing) VALUES (?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET identity = excluded.identity, listing = excluded.listing
@@ -101,6 +167,53 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
         listingBytes = updatedTotal
         if (++pending >= 32) flush()
+    }
+
+    fun recordLargeListing(path: String, identity: String, size: Long, input: InputStream, check: () -> Unit) {
+        val updatedTotal = listingTotalAfterReplacement(path, size)
+        if (updatedTotal > LISTING_LIMIT) return
+        transactListing {
+            deleteListing(path, "native_listings")
+            deleteListing(path, "large_listing_pages")
+            deleteListing(path, "large_listings")
+            connection.prepareStatement("INSERT INTO large_listing_pages(path, ordinal, page) VALUES (?, ?, ?)").use {
+                var offset = 0L
+                while (offset < size) {
+                    check()
+                    val expected = minOf(PAGE_BYTES.toLong(), size - offset).toInt()
+                    val page = input.readNBytes(expected)
+                    if (page.size != expected || (offset + expected == size && page.last() != 0.toByte())) {
+                        throw IOException("Incomplete directory listing spool")
+                    }
+                    it.setString(1, path)
+                    it.setLong(2, offset / PAGE_BYTES)
+                    it.setBytes(3, page)
+                    it.executeUpdate()
+                    offset += expected
+                }
+            }
+            connection.prepareStatement("INSERT INTO large_listings(path, identity, bytes) VALUES (?, ?, ?)").use {
+                it.setString(1, path)
+                it.setString(2, identity)
+                it.setLong(3, size)
+                it.executeUpdate()
+            }
+        }
+        listingBytes = updatedTotal
+        pending++
+        flush()
+    }
+
+    private inline fun transactListing(write: () -> Unit) {
+        val savepoint = connection.setSavepoint()
+        try {
+            write()
+            connection.releaseSavepoint(savepoint)
+        } catch (error: Exception) {
+            connection.rollback(savepoint)
+            connection.releaseSavepoint(savepoint)
+            throw error
+        }
     }
 
     fun prefersNative(rootIdentity: String): Boolean =
@@ -166,6 +279,8 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("DELETE FROM native_listings")
             it.executeUpdate("DELETE FROM native_backend")
             it.executeUpdate("DELETE FROM traversal_resume")
+            it.executeUpdate("DELETE FROM large_listing_pages")
+            it.executeUpdate("DELETE FROM large_listings")
         }
         connection.commit()
         pending = 0
@@ -174,5 +289,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     override fun close() {
         connection.close()
+    }
+
+    private companion object {
+        const val PAGE_BYTES = 64 * 1024
+        const val LISTING_LIMIT = 64L * 1024 * 1024
     }
 }

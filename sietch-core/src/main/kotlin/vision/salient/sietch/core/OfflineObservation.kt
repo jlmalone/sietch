@@ -435,19 +435,24 @@ private fun walkListed(
     }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
-        checkDirectory()
-        visitListedChildren(path, cached.inputStream(), work, ::walkChild)
+        cached.use {
+            checkDirectory()
+            visitListedChildren(path, it, work, ::walkChild)
+        }
     } else if (native) {
-        readNativeListing(path, work) { stream, size ->
+        readNativeListing(path, work) { file, size ->
             checkDirectory()
             if (size <= MAX_DIRECTORY_LISTING_BYTES) {
-                val listing = stream.readNBytes(size.toInt())
+                val listing = Channels.newInputStream(file).readNBytes(size.toInt())
                 if (listing.size.toLong() != size) throw IOException("Incomplete directory listing")
                 if (listing.isNotEmpty() && listing.last() != 0.toByte()) throw IOException("Incomplete directory listing")
                 enumeration?.recordListing(relative, identity, listing)
                 visitListedChildren(path, listing.inputStream(), work, ::walkChild)
             } else {
-                visitListedChildren(path, stream, work, ::walkChild)
+                enumeration?.recordLargeListing(relative, identity, size, Channels.newInputStream(file), work::check)
+                file.position(0)
+                checkDirectory()
+                visitListedChildren(path, Channels.newInputStream(file), work, ::walkChild)
             }
         }
     } else {
@@ -521,7 +526,7 @@ private fun appendListingNameBytes(name: ByteArrayOutputStream, buffer: ByteArra
     name.write(buffer, offset, length)
 }
 
-private fun readNativeListing(path: Path, work: ObservationWork, consume: (InputStream, Long) -> Unit) {
+private fun readNativeListing(path: Path, work: ObservationWork, consume: (FileChannel, Long) -> Unit) {
     val spool = Files.createTempFile(work.state, "native-listing-", ".tmp")
     var bytes = 0L
     try {
@@ -534,7 +539,7 @@ private fun readNativeListing(path: Path, work: ObservationWork, consume: (Input
             }
             work.check()
             file.position(0)
-            consume(Channels.newInputStream(file), bytes)
+            consume(file, bytes)
         }
     } finally {
         work.releaseNativeSpool(bytes)
