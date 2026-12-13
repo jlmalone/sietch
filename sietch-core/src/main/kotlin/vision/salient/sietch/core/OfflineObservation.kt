@@ -396,8 +396,8 @@ private data class PublicationEvidence(
         val saved = if (progress != null && snapshot != null && epoch != null) {
             requireSnapshot(root, work)
             if (Files.isRegularFile(progress, NOFOLLOW_LINKS) && Files.size(progress) <= 16_384) {
-                readPublicationFile(progress, DirectoryValidationProgress.serializer(), work)
-                    .takeIf { it.epoch == epoch && it.snapshot == snapshot }
+                readValidationProgress(progress, DirectoryValidationProgress.serializer(), work)
+                    ?.takeIf { it.epoch == epoch && it.snapshot == snapshot }
             } else null
         } else null
         val pageSize = saved?.pageSize?.coerceIn(1, DIRECTORY_VALIDATION_PAGE_SIZE) ?: DIRECTORY_VALIDATION_PAGE_SIZE
@@ -758,8 +758,8 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
     }
     val resumable = pending.evidence.snapshotIdentity != null || pending.evidence.requireVerityFiles
     val start = if (resumable && Files.isRegularFile(files.progress, NOFOLLOW_LINKS) && Files.size(files.progress) <= 4096) {
-        readPublicationFile(files.progress, PublicationProgress.serializer(), work)
-            .takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
+        readValidationProgress(files.progress, PublicationProgress.serializer(), work)
+            ?.takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
     } else null
     var cursor = start ?: PublicationProgress(pending.fileIndexIdentity, 0, 0)
     var persisted = start
@@ -868,6 +868,14 @@ private fun publicationPath(root: Path, relative: String): Path {
     }
     return root.resolve(suffix)
 }
+
+private fun <T> readValidationProgress(path: Path, serializer: KSerializer<T>, work: ObservationWork): T? =
+    try {
+        readPublicationFile(path, serializer, work)
+    } catch (_: SerializationException) {
+        // A damaged progress hint can be rebuilt from the staged evidence.
+        null
+    }
 
 private fun ignoreIndicators(path: Path): ChangeIndicators? {
     val indicators = try {
