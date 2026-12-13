@@ -882,15 +882,23 @@ private fun requireKnownFilesAccountedFor(
     } catch (_: NoSuchFileException) {
         null
     }
+    var excludedSubtree: Path? = null
     for (relative in checkpoint.omittedPublishedPaths(pending.baseIdentity, work::check)) {
         work.check()
         val path = publicationPath(root, relative)
         if (path == root) throw IOException("Invalid omitted file path")
+        if (excludedSubtree?.let(path::startsWith) == true) continue
+        excludedSubtree = null
         val parent = requireNotNull(path.parent)
         val rules = SietchIgnoreChain.create()
         var directory = root
         while (true) {
-            if (attributes(directory)?.isDirectory != true) break
+            if (attributes(directory)?.isDirectory != true) {
+                if (directory != root && checkpoint.hasCompleteDirectory(root.relativize(directory.parent).toString())) {
+                    excludedSubtree = directory
+                }
+                break
+            }
             if (!matchesScopedMount(directory, mountScope) ||
                 Files.getAttribute(directory, "unix:dev", NOFOLLOW_LINKS).toString() != pending.evidence.device
             ) throw TraversalChanged("Nested mount prevents verification of an omitted file")
@@ -908,7 +916,10 @@ private fun requireKnownFilesAccountedFor(
                 break
             }
             val next = directory.resolve(directory.relativize(parent).getName(0))
-            if (rules.isIgnored(root.relativize(next), isDirectory = true)) break
+            if (rules.isIgnored(root.relativize(next), isDirectory = true)) {
+                if (checkpoint.hasCompleteDirectory(relativeDirectory)) excludedSubtree = next
+                break
+            }
             directory = next
             work.check()
         }
