@@ -397,7 +397,10 @@ private data class PublicationEvidence(
             requireSnapshot(root, work)
             if (Files.isRegularFile(progress, NOFOLLOW_LINKS) && Files.size(progress) <= 16_384) {
                 readValidationProgress(progress, DirectoryValidationProgress.serializer(), work)
-                    ?.takeIf { it.epoch == epoch && it.snapshot == snapshot }
+                    ?.takeIf {
+                        it.epoch == epoch && it.snapshot == snapshot &&
+                            (it.lastPath == null || checkpoint?.hasCompleteDirectory(it.lastPath) == true)
+                    }
             } else null
         } else null
         val pageSize = saved?.pageSize?.coerceIn(1, DIRECTORY_VALIDATION_PAGE_SIZE) ?: DIRECTORY_VALIDATION_PAGE_SIZE

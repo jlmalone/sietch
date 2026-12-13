@@ -452,15 +452,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
+    fun hasCompleteDirectory(path: String): Boolean =
+        connection.prepareStatement("SELECT 1 FROM traversal_directories WHERE path=? AND complete=1").use {
+            it.setString(1, path)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+
     fun directoryPages(epoch: String, afterPath: String?, pageSize: Int): Sequence<List<PublicationDirectory>> = sequence {
         requireCompleteRoot(epoch)
-        if (afterPath != null) {
-            val exists = connection.prepareStatement("SELECT 1 FROM traversal_directories WHERE path=? AND complete=1").use {
-                it.setString(1, afterPath)
-                it.executeQuery().use { rows -> rows.next() }
-            }
-            if (!exists) throw TraversalChanged("Saved directory validation boundary is missing")
-        }
         var after = afterPath
         while (true) {
             val filter = if (after == null) "" else "WHERE path > ?"
