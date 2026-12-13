@@ -1948,12 +1948,11 @@ private fun walkListed(
         visitor.postVisitDirectory(path, null)
         return
     }
-    fun walkChild(child: Path, uncached: Boolean) {
+    fun walkChild(child: Path, reuseStaged: Boolean = true) {
         work.check()
-        // A resumed traversal validates every staged regular file before
-        // publication. An uncached listing can therefore replay names without
-        // repeating metadata reads for files it already staged.
-        if (resumed && uncached && enumeration?.hasStagedFile(root.relativize(child).toString()) == true) {
+        // Final publication validates every staged regular file. A newly
+        // cached listing can also contain names staged during streaming.
+        if (resumed && reuseStaged && enumeration?.hasStagedFile(root.relativize(child).toString()) == true) {
             work.entry(directory = false, charge = false)
             return
         }
@@ -1967,10 +1966,11 @@ private fun walkListed(
         }
     }
     fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
+        val reuseStaged = !persisted || (resumed && enumeration?.streamsNativeListing(relative) == true)
         try {
             visitListingRecords(input, work, offset) { record, start, end, nextOffset ->
                 val child = decodeListedChild(path, record, start, end)
-                walkChild(child, uncached = !persisted)
+                walkChild(child, reuseStaged)
                 if (persisted) enumeration?.advanceDirectory(relative, nextOffset)
             }
         } catch (invalid: InvalidDirectoryListing) {
@@ -1998,7 +1998,7 @@ private fun walkListed(
             checkDirectory()
             read { record, nameStart, nameEnd, child ->
                 work.check()
-                if (entries >= replayEntries) walkChild(child(), uncached = true)
+                if (entries >= replayEntries) walkChild(child())
                 digest.update(record, nameStart, nameEnd - nameStart)
                 digest.update(0.toByte())
                 entries++
@@ -2090,7 +2090,7 @@ private fun walkListed(
                 }
                 try {
                     while (completed < names.size) {
-                        walkChild(path.resolve(names[completed]), uncached = true)
+                        walkChild(path.resolve(names[completed]))
                         completed++
                         if (completed - checkpointed >= 32 && completed < names.size) savePageProgress()
                     }
@@ -2159,10 +2159,10 @@ private fun walkListed(
     fun visitPortableOverflow(input: InputStream, first: Path, children: Iterator<Path>) {
         if (enumeration == null) {
             visitListing(input, persisted = false)
-            walkChild(first, uncached = true)
+            walkChild(first)
             for (child in children) {
                 work.check()
-                walkChild(child, uncached = true)
+                walkChild(child)
             }
             return
         }
@@ -2289,7 +2289,7 @@ private fun walkListed(
                             break
                         }
                     }
-                    walkChild(child, uncached = true)
+                    walkChild(child)
                 }
             }
             work.check()
