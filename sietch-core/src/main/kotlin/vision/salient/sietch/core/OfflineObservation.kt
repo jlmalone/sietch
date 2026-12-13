@@ -1556,12 +1556,16 @@ private fun walkListed(
         }
     }
     fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
-        visitListedChildren(path, input, work, offset) { child, end ->
+        visitListingRecords(input, work, offset) { record, end ->
+            val child = checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
             walkChild(child, uncached = !persisted)
             if (persisted) enumeration?.advanceDirectory(relative, end)
         }
     }
-    fun visitStreamedListing(state: EnumerationCheckpoint, nativeNames: Boolean, read: ((Path) -> Unit) -> Unit) {
+    fun visitStreamedListing(
+        state: EnumerationCheckpoint, nativeNames: Boolean,
+        read: ((ByteArray, Int, () -> Path) -> Unit) -> Unit,
+    ) {
         val saved = state.listingPrefix(relative, nativeNames)
         val replayEntries = saved?.entries ?: 0L
         if (saved != null && (replayEntries <= 0 || saved.digest.size != 32)) throw DirectoryEvidenceChanged(relative)
@@ -1575,13 +1579,10 @@ private fun walkListed(
         }
         try {
             checkDirectory()
-            read { child ->
+            read { record, nameStart, child ->
                 work.check()
-                val name = child.fileName.toString()
-                if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
-                if (entries >= replayEntries) walkChild(child, uncached = true)
-                val nameBytes = name.toByteArray(Charsets.UTF_8)
-                digest.update(nameBytes, 0, nameBytes.size)
+                if (entries >= replayEntries) walkChild(child(), uncached = true)
+                digest.update(record, nameStart, record.size - nameStart)
                 digest.update(0.toByte())
                 entries++
                 if (entries == replayEntries && !digestPrefix().contentEquals(requireNotNull(saved).digest)) {
@@ -1662,10 +1663,20 @@ private fun walkListed(
     } else if (pageBackend != null && enumeration != null && walkNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native && enumeration?.streamsNativeListing(relative) == true) {
+        val parentBytes = (path.toString().trimEnd('/') + "/").encodeToByteArray()
         visitStreamedListing(enumeration, nativeNames = true) { accept ->
             work.nativeListing {
                 withNativeListing(path, work) { input ->
-                    visitListedChildren(path, input, work, offset = 0) { child, _ -> accept(child) }
+                    visitListingRecords(input, work, offset = 0) { record, _ ->
+                        if (record.size <= parentBytes.size || parentBytes.indices.any { record[it] != parentBytes[it] }) {
+                            throw IOException("Directory entry escaped its parent")
+                        }
+                        // Replayed names have already passed path validation.
+                        // Match their original bytes before walking any new child.
+                        accept(record, parentBytes.size) {
+                            checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
+                        }
+                    }
                 }
             }
         }
@@ -1707,7 +1718,11 @@ private fun walkListed(
         // iterator yields them instead of waiting for a complete name spool.
         visitStreamedListing(enumeration, nativeNames = false) { accept ->
             Files.newDirectoryStream(path).use { stream ->
-                for (child in stream) accept(child)
+                for (child in stream) {
+                    val name = child.fileName.toString()
+                    if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+                    accept(name.encodeToByteArray(), 0) { child }
+                }
             }
         }
     } else {
@@ -1822,8 +1837,8 @@ private fun checkedListedChild(parent: Path, name: String): Path {
     return child
 }
 
-private fun visitListedChildren(parent: Path, input: InputStream, work: ObservationWork,
-                                offset: Long, visit: (Path, Long) -> Unit) {
+private fun visitListingRecords(input: InputStream, work: ObservationWork,
+                                offset: Long, visit: (ByteArray, Long) -> Unit) {
     if (offset < 0) throw TraversalChanged("Invalid directory listing cursor")
     if (offset > 0) {
         try {
@@ -1845,7 +1860,7 @@ private fun visitListedChildren(parent: Path, input: InputStream, work: Observat
             if (buffer[index] != 0.toByte()) continue
             appendListingNameBytes(name, buffer, start, index - start)
             work.check()
-            visit(checkedListedChild(parent, name.toByteArray().decodeToString(throwOnInvalidSequence = true)), position + index + 1)
+            visit(name.toByteArray(), position + index + 1)
             name.reset()
             start = index + 1
         }
