@@ -761,7 +761,8 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         readValidationProgress(files.progress, PublicationProgress.serializer(), work)
             ?.takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
     } else null
-    var cursor = start ?: PublicationProgress(pending.fileIndexIdentity, 0, 0)
+    val beginning = PublicationProgress(pending.fileIndexIdentity, 0, 0)
+    var cursor = start ?: beginning
     var persisted = start
     fun persist() {
         if (!resumable) return
@@ -790,10 +791,11 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
     try {
         FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
             val size = channel.size()
+            if ((size == 0L) != (fileCount == 0)) throw IOException("Pending observation file index size does not match its summary")
             if (cursor.offset !in 0..size || cursor.checkedFiles !in 0..fileCount ||
                 (cursor.offset == 0L) != (cursor.checkedFiles == 0) ||
                 (cursor.offset == size) != (cursor.checkedFiles == fileCount)
-            ) throw IOException("Invalid pending observation validation cursor")
+            ) cursor = beginning
             channel.position(cursor.offset)
             DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
                 while (cursor.checkedFiles < fileCount) {
