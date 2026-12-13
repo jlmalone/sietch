@@ -230,6 +230,10 @@ private fun collectObservation(
     val rules = SietchIgnoreChain.create()
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
     val directories = mutableMapOf<Path, String>()
+    val ignoreObservations = mutableMapOf<Path, Pair<String, Long>?>()
+
+    fun ignoreIndicators(path: Path): Pair<String, Long>? =
+        if (Files.notExists(path, NOFOLLOW_LINKS)) null else changeIndicators(path)
 
     fun visit(path: Path, attributes: BasicFileAttributes, directory: Boolean) {
         if (enumeration == null) work.entry(directory)
@@ -245,11 +249,12 @@ private fun collectObservation(
 
             directories[dir] = changeIndicators(dir).first
             val ignoreFile = dir.resolve(".sietchignore")
-            if (!Files.notExists(ignoreFile, NOFOLLOW_LINKS)) {
-                val before = changeIndicators(ignoreFile)
+            val before = ignoreIndicators(ignoreFile)
+            ignoreObservations[ignoreFile] = before
+            if (before != null) {
                 val parsed = SietchIgnore.parse(Files.newInputStream(ignoreFile, NOFOLLOW_LINKS)
                     .bufferedReader().use { it.readLines() })
-                if (before != changeIndicators(ignoreFile)) throw IOException("Ignore rules changed during scan")
+                if (before != ignoreIndicators(ignoreFile)) throw IOException("Ignore rules changed during scan")
                 directoryRules[dir] = parsed
                 rules.push(parsed)
             }
@@ -299,6 +304,10 @@ private fun collectObservation(
     for ((directory, indicators) in directories) {
         work.check()
         if (changeIndicators(directory).first != indicators) throw IOException("Directory changed during scan")
+    }
+    for ((ignoreFile, indicators) in ignoreObservations) {
+        work.check()
+        if (ignoreIndicators(ignoreFile) != indicators) throw IOException("Ignore rules changed during scan")
     }
     if (resolveRoot() != root ||
         Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootAttributes.fileKey()
