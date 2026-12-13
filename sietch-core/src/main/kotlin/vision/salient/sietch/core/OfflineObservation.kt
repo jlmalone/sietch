@@ -1555,6 +1555,13 @@ private fun walkListed(
         } catch (failure: DirectoryIteratorException) {
             throw failure.cause ?: failure
         } catch (failure: ObservationBudgetReached) {
+            if (entries < replayEntries) {
+                throw ObservationBudgetReached(
+                    "Directory replay reached the scan deadline after $entries of $replayEntries saved entries. " +
+                        "The saved prefix and published catalog are retained.",
+                    failure,
+                )
+            }
             if (entries > savedEntries) persistPrefix()
             throw failure
         }
