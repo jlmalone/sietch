@@ -55,6 +55,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EROFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_SQUASHFS_X64("c", "getdents64", 0x000B0000),
     LINUX_SQUASHFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_CRAMFS_X64("c", "getdents64", 0x000B0000),
+    LINUX_CRAMFS_ARM64("c", "getdents64", 0x0008C000),
     LINUX_NILFS2_X64("c", "getdents64", 0x000B0000),
     LINUX_NILFS2_ARM64("c", "getdents64", 0x0008C000),
     LINUX_F2FS_X64("c", "getdents64", 0x000B0000),
@@ -74,7 +76,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     val isSquashfs: Boolean get() = this == LINUX_SQUASHFS_X64 || this == LINUX_SQUASHFS_ARM64
     val requiresExactDirectorySizeAtEnd: Boolean
         get() = isSquashfs || this == LINUX_HFS_X64 || this == LINUX_HFS_ARM64 ||
-            this == LINUX_HFSPLUS_X64 || this == LINUX_HFSPLUS_ARM64
+            this == LINUX_HFSPLUS_X64 || this == LINUX_HFSPLUS_ARM64 ||
+            this == LINUX_CRAMFS_X64 || this == LINUX_CRAMFS_ARM64
     val isNilfs2: Boolean get() = this == LINUX_NILFS2_X64 || this == LINUX_NILFS2_ARM64
     val requiresPageBoundaryProbe: Boolean get() = isNilfs2 || this == LINUX_EXT2_X64 || this == LINUX_EXT2_ARM64
     val requiresDirectorySizeAtEnd: Boolean
@@ -103,6 +106,8 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "erofs" && architecture in setOf("aarch64", "arm64") -> LINUX_EROFS_ARM64
                 os == "Linux" && filesystem == "squashfs" && architecture in setOf("amd64", "x86_64") -> LINUX_SQUASHFS_X64
                 os == "Linux" && filesystem == "squashfs" && architecture in setOf("aarch64", "arm64") -> LINUX_SQUASHFS_ARM64
+                os == "Linux" && filesystem == "cramfs" && architecture in setOf("amd64", "x86_64") -> LINUX_CRAMFS_X64
+                os == "Linux" && filesystem == "cramfs" && architecture in setOf("aarch64", "arm64") -> LINUX_CRAMFS_ARM64
                 os == "Linux" && filesystem == "nilfs2" && architecture in setOf("amd64", "x86_64") -> LINUX_NILFS2_X64
                 os == "Linux" && filesystem == "nilfs2" && architecture in setOf("aarch64", "arm64") -> LINUX_NILFS2_ARM64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64

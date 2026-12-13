@@ -179,6 +179,11 @@ zero before that boundary. Final publication validation still runs
 within one cycle.
 [Linux SquashFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/squashfs/dir.c)
 
+Read-only Linux CramFS mounts with a unique mount ID can resume by byte
+position. An empty read counts as completion only at the exact directory
+size. Final publication validation still has to complete in one cycle.
+[Linux CramFS directory iterator](https://github.com/torvalds/linux/blob/v6.12/fs/cramfs/inode.c#L647)
+
 Linux UDF and ROMFS continue to use portable listing. UDF can reread the
 directory from the beginning in the kernel after reopening or seeking.
 ROMFS can report an empty read after a device error, so an empty read

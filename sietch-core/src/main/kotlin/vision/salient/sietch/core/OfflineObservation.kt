@@ -1435,7 +1435,7 @@ private fun collectObservation(
     val filesystem = store?.type().orEmpty()
     val countsNewExtPaths = filesystem in setOf("ext2", "ext4")
     val readOnlyLinuxPaging = os == "Linux" &&
-        filesystem in setOf("ext2", "hfs", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs", "nilfs2")
+        filesystem in setOf("ext2", "hfs", "hfsplus", "vfat", "msdos", "ntfs3", "iso9660", "erofs", "squashfs", "cramfs", "nilfs2")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem in setOf("ntfs", "msdos", "hfs")
     val darwinMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyMountIdentity(root, filesystem) else null
     if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
