@@ -27,9 +27,11 @@ private data class Enrollment(
     val volumeUuid: String,
     val partitionUuid: String,
     val relativeRoot: String,
+    val mountPath: String? = null,
+    val mountRoot: String = "/",
 )
 
-class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled macOS root") {
+class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
     private val enrollmentFile by argument("enrollment-file")
     private val maxSeconds by option("--max-seconds", help = "Time budget for enumerating and hashing").long().default(120L)
     private val maxEntries by option("--max-entries", help = "Maximum filesystem entries examined").long().default(20_000L)
@@ -55,12 +57,23 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         require(enrollment.format == 1)
         UUID.fromString(enrollment.originId)
         UUID.fromString(enrollment.rootId)
-        UUID.fromString(enrollment.volumeUuid)
-        UUID.fromString(enrollment.partitionUuid)
+        val linux = System.getProperty("os.name") == "Linux"
+        if (linux) {
+            require(enrollment.volumeUuid.matches(Regex("[0-9a-fA-F]{4}-[0-9a-fA-F]{4}|[0-9a-fA-F]{16}")) ||
+                isCanonicalUuid(enrollment.volumeUuid)
+            ) { "Invalid Linux filesystem identifier" }
+            require(enrollment.partitionUuid.matches(Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{2}")) ||
+                isCanonicalUuid(enrollment.partitionUuid)
+            ) { "Invalid Linux partition identifier" }
+        } else {
+            UUID.fromString(enrollment.volumeUuid)
+            UUID.fromString(enrollment.partitionUuid)
+        }
         val relative = Path.of(enrollment.relativeRoot)
         require(!relative.isAbsolute && relative.toString().isNotEmpty() && relative.none { it.toString() in listOf(".", "..") })
         val state = file.parent.toRealPath().resolve(enrollment.rootId)
-        val mount = findEnrolledMount(enrollment)
+        val mounted = if (linux) linuxMount(enrollment) else null
+        val mount = mounted?.target ?: findEnrolledMount(enrollment)
         val initialRoot = resolveEnrolledRoot(mount, relative)
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
@@ -73,7 +86,9 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                     "bytesHashed=${metrics.bytesHashed} elapsedMs=${metrics.elapsedMillis}", err = true)
             },
         ) {
-            require(matchesEnrollment(mount, enrollment)) { "Enrolled volume changed during scan" }
+            require(if (mounted == null) matchesEnrollment(mount, enrollment) else linuxMount(enrollment) == mounted) {
+                "Enrolled volume changed during scan"
+            }
             val root = resolveEnrolledRoot(mount, relative)
             require(!state.toAbsolutePath().normalize().startsWith(root)) { "State must be outside the enrolled root" }
             root
@@ -81,6 +96,71 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         echo("Committed revision ${observation.revision} with ${observation.fileCount} observed files")
     }
 }
+
+private data class LinuxMount(val id: Long, val target: Path, val deviceNumber: String)
+
+private fun isCanonicalUuid(value: String): Boolean =
+    runCatching { UUID.fromString(value).toString().equals(value, ignoreCase = true) }.getOrDefault(false)
+
+private fun linuxMount(enrollment: Enrollment): LinuxMount {
+    val device = linuxDiskAlias(Path.of("/dev/disk/by-uuid"), enrollment.volumeUuid)
+    val partition = linuxDiskAlias(Path.of("/dev/disk/by-partuuid"), enrollment.partitionUuid)
+    require(device == partition) { "Enrolled filesystem and partition identify different devices" }
+    val expectedRoot = Path.of(enrollment.mountRoot)
+    val expectedTarget = enrollment.mountPath?.let { Path.of(it) }
+    require(expectedRoot.isAbsolute && expectedRoot == expectedRoot.normalize() &&
+        (expectedTarget == null || expectedTarget.isAbsolute && expectedTarget == expectedTarget.normalize())
+    ) { "Linux mount paths must be absolute and normalized" }
+    val mountTable = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { input ->
+        val limit = 512 * 1024
+        val bytes = input.readNBytes(limit + 1)
+        require(bytes.size <= limit) { "Mount table exceeds the supported lookup budget" }
+        bytes.decodeToString(throwOnInvalidSequence = true)
+    }
+    val targets = mutableListOf<Path>()
+    val candidates = mountTable.lineSequence().filter { it.isNotEmpty() }.mapNotNull { line ->
+        val separator = line.indexOf(" - ")
+        require(separator >= 0) { "Invalid Linux mount table record" }
+        val fields = line.substring(0, separator).split(' ')
+        val filesystem = line.substring(separator + 3).split(' ')
+        require(fields.size >= 6 && filesystem.size >= 3) { "Invalid Linux mount table record" }
+        val target = Path.of(decodeMountField(fields[4]))
+        targets.add(target)
+        if (expectedTarget != null && target != expectedTarget) return@mapNotNull null
+        val source = Path.of(decodeMountField(filesystem[1]))
+        if (!source.startsWith("/dev") || Path.of(decodeMountField(fields[3])) != expectedRoot) return@mapNotNull null
+        val resolvedSource = try {
+            source.toRealPath()
+        } catch (_: java.nio.file.NoSuchFileException) {
+            return@mapNotNull null
+        }
+        if (device != resolvedSource) return@mapNotNull null
+        LinuxMount(fields[0].toLong(), target, fields[2])
+    }.toList()
+    require(candidates.size == 1) { "Enrolled Linux mount is unavailable or ambiguous" }
+    val candidate = candidates.single()
+    val coveringMounts = targets.filter { candidate.target.startsWith(it) }
+    val deviceId = (Files.getAttribute(candidate.target, "unix:dev", NOFOLLOW_LINKS) as Number).toLong()
+    val major = ((deviceId ushr 8) and 0xfff) or ((deviceId ushr 32) and 0xfffff000L)
+    val minor = (deviceId and 0xff) or ((deviceId ushr 12) and 0xffffff00L)
+    require(candidate.deviceNumber == "$major:$minor" && coveringMounts.size == coveringMounts.distinct().size) {
+        "Enrolled Linux mount is hidden or has changed"
+    }
+    return candidate
+}
+
+private fun linuxDiskAlias(directory: Path, identifier: String): Path {
+    val matches = Files.list(directory).use { entries ->
+        entries.filter { it.fileName.toString().equals(identifier, ignoreCase = true) }.limit(2).toList()
+    }
+    require(matches.size == 1 && Files.isSymbolicLink(matches.single())) { "Enrolled disk alias is unavailable or ambiguous" }
+    return matches.single().toRealPath()
+}
+
+private val mountEscape = Regex("""\\(040|011|012|134)""")
+
+private fun decodeMountField(value: String): String =
+    mountEscape.replace(value) { it.groupValues[1].toInt(8).toChar().toString() }
 
 private fun matchesEnrollment(mount: Path, enrollment: Enrollment): Boolean {
     val info = volumeInfo(mount)

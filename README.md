@@ -112,6 +112,12 @@ without nested mounts. The kernel must identify a read-only snapshot with a
 stable UUID, tree ID and generation before earlier validation pages can be reused.
 [Btrfs subvolumes and snapshots](https://btrfs.readthedocs.io/en/latest/Subvolumes.html)
 
+For `sietch observe` on Linux, set `volumeUuid` and `partitionUuid` to the UUID
+and PARTUUID whose device aliases resolve to the same partition. Set
+`mountPath` when more than one mount matches. For a Btrfs subvolume, set
+`mountRoot` to the subvolume path reported in mountinfo. Its default is `/`.
+[Linux mount information](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html)
+
 On bounded scans, native enumeration uses the remaining scan time. Manual
 scans without a cycle limit use a 20-second timeout per native listing.
 
