@@ -55,10 +55,11 @@ Until publication, the prior observation remains available.
 If a scan stops after the atomic catalog rename, the next scan can finish
 recording its summary and index from a receipt tied to the installed file.
 Every bounded scan validates the staged file metadata before publication,
-including unchanged scans. Sietch persists validation progress periodically
-so a forced stop can resume close to the last completed record.
-The `observe` command exits with status 75 when the scan budget is reached
-and checkpoint state is saved. The previous catalog remains available.
+including unchanged scans. Snapshot-bound validation and enrolled verity
+files can resume from a persisted file cursor. Ordinary mutable roots
+recheck staged files and directory evidence within one cycle. The
+`observe` command exits with status 75 on budget deferral. Any previous
+catalog remains available.
 
 Bounded traversal also saves completed subtrees, their file observations, and
 the byte offset after each completed child in a cached directory listing.
@@ -177,6 +178,13 @@ position equals the directory size because an I/O failure can return
 zero before that boundary. Final publication validation still runs
 within one cycle.
 [Linux SquashFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/squashfs/dir.c)
+
+Linux UDF and ROMFS continue to use portable listing. UDF can reread the
+directory from the beginning in the kernel after reopening or seeking.
+ROMFS can report an empty read after a device error, so an empty read
+alone does not establish its terminal position.
+[Linux UDF directory iterator](https://github.com/torvalds/linux/blob/master/fs/udf/dir.c)
+[Linux ROMFS directory iterator](https://github.com/torvalds/linux/blob/master/fs/romfs/super.c)
 
 Read-only Linux NILFS2 mounts with a unique mount ID can resume native
 directory paging on x86-64 and arm64. Sietch probes the previous kernel
