@@ -892,6 +892,25 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         } else null
         var activeBatch = 0
         val changedFiles = ConcurrentLinkedQueue<String>()
+        fun validate(records: List<PublicationFile>): BooleanArray {
+            val sealed = BooleanArray(records.size)
+            if (workers == null || records.size == 1) {
+                withLinuxStatxBatch {
+                    records.forEachIndexed { index, record -> sealed[index] = pending.evidence.validateFile(root, record, work) }
+                }
+            } else {
+                validateBatch(workers, workerCount, records.size, work) { index ->
+                    try {
+                        sealed[index] = pending.evidence.validateFile(root, records[index], work)
+                    } catch (changed: FileEvidenceChanged) {
+                        changedFiles.add(changed.relativeFile)
+                    }
+                }
+                val changed = changedFiles.toList()
+                if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
+            }
+            return sealed
+        }
         fun defer(failure: ObservationBudgetReached): Nothing {
             val changed = changedFiles.toList()
             if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed).apply { addSuppressed(failure) }
@@ -932,20 +951,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                             offset += length
                             record to recordOffset
                         }
-                        val sealed = BooleanArray(count)
-                        if (workers == null || count == 1) {
-                            sealed[0] = pending.evidence.validateFile(root, batch.single().first, work)
-                        } else {
-                            validateBatch(workers, workerCount, count, work) { index ->
-                                try {
-                                    sealed[index] = pending.evidence.validateFile(root, batch[index].first, work)
-                                } catch (changed: FileEvidenceChanged) {
-                                    changedFiles.add(changed.relativeFile)
-                                }
-                            }
-                            val changed = changedFiles.toList()
-                            if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
-                        }
+                        val sealed = validate(batch.map { it.first })
                         if (offsets != null) {
                             val unsealed = ByteBuffer.allocate(count * Long.SIZE_BYTES)
                             for (index in batch.indices) if (!sealed[index]) unsealed.putLong(batch[index].second)
@@ -964,7 +970,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             if (cursor != persisted) persist()
             if (offsets != null) {
                 if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
-                revalidateMutableFiles(pending, files, root, work, offsets, cursor.mutableFiles, workers, workerCount, batchSize)
+                revalidateMutableFiles(files.fileIndex, work, offsets, cursor.mutableFiles, batchSize) { validate(it) }
                 if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
             }
         } catch (_: TimeoutException) {
@@ -985,13 +991,13 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
 }
 
 private fun revalidateMutableFiles(
-    pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork,
-    offsets: FileChannel, mutableFiles: Int, workers: ExecutorService?, workerCount: Int, batchSize: Int,
+    fileIndex: Path, work: ObservationWork, offsets: FileChannel, mutableFiles: Int, batchSize: Int,
+    validate: (List<PublicationFile>) -> Unit,
 ) {
     if (mutableFiles == 0) return
     offsets.position(0)
     val positions = DataInputStream(Channels.newInputStream(offsets).buffered(64 * 1024))
-    FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
+    FileChannel.open(fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
         val size = channel.size()
         DataInputStream(Channels.newInputStream(channel)).use { records ->
             var previous = -1L
@@ -1006,11 +1012,7 @@ private fun revalidateMutableFiles(
                     previous = position
                     record
                 }
-                if (workers == null || batch.size == 1) {
-                    withLinuxStatxBatch { batch.forEach { pending.evidence.validateFile(root, it, work) } }
-                } else validateBatch(workers, workerCount, batch.size, work) { index ->
-                    pending.evidence.validateFile(root, batch[index], work)
-                }
+                validate(batch)
                 remaining -= batch.size
             }
         }
