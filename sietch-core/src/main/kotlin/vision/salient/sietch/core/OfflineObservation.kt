@@ -980,7 +980,7 @@ private fun collectObservation(
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
-    enumeration?.bindRoot(rootIdentity)
+    enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
         (filesystem == "zfs" && zfsSnapshot == null) ||

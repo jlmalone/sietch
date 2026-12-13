@@ -119,7 +119,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
-    fun bindRoot(rootIdentity: String) {
+    fun bindRoot(rootIdentity: String, check: () -> Unit = {}) {
         if (boundRoot == rootIdentity) return
         val existing = connection.createStatement().use { statement ->
             statement.executeQuery("SELECT identity FROM checkpoint_root WHERE id = 1").use {
@@ -127,18 +127,23 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
         if (existing != rootIdentity) {
+            // Invalidate the old binding before committing any partial cleanup.
+            // The next cycle must finish cleanup even if the old root returns.
+            resetTraversal()
             connection.createStatement().use {
-                it.executeUpdate("DELETE FROM visited_entries")
-                it.executeUpdate("DELETE FROM observed_files")
-                it.executeUpdate("DELETE FROM native_listings")
-                it.executeUpdate("DELETE FROM large_listing_pages")
-                it.executeUpdate("DELETE FROM large_listings")
+                it.executeUpdate("DELETE FROM checkpoint_root")
                 it.executeUpdate("DELETE FROM used_listings")
-                it.executeUpdate("DELETE FROM traversal_epoch")
             }
+            connection.commit()
+            pending = 0
+            boundRoot = null
+            listingBytes = null
+            for (table in listOf("visited_entries", "observed_files", "native_listings", "large_listing_pages", "large_listings")) {
+                clearRowsInBatches(table, check)
+            }
+            connection.createStatement().use { it.executeUpdate("DELETE FROM published_scan_cache_cleanup") }
             connection.prepareStatement("""
                 INSERT INTO checkpoint_root(id, identity) VALUES (1, ?)
-                ON CONFLICT(id) DO UPDATE SET identity = excluded.identity
             """.trimIndent()).use {
                 it.setString(1, rootIdentity)
                 it.executeUpdate()
