@@ -864,7 +864,7 @@ private fun collectObservation(
     }
     try {
         if (useNative || enumeration != null) {
-            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, snapshot != null)
         } else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
@@ -961,6 +961,7 @@ private fun walkListed(
     directories: Map<Path, EnumerationCheckpoint.TraversalDirectory>,
     native: Boolean,
     resumed: Boolean,
+    snapshot: Boolean,
 ) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -985,7 +986,7 @@ private fun walkListed(
             work.entry(directory = false, charge = false)
             return
         }
-        walkListed(root, child, visitor, work, enumeration, directories, native, resumed)
+        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, snapshot)
     }
     fun checkDirectory() {
         if (changeIndicators(path).fingerprint != identity) throw TraversalChanged("Directory changed during enumeration")
@@ -996,6 +997,29 @@ private fun walkListed(
             if (persisted) enumeration?.advanceDirectory(relative, end)
         }
     }
+    fun walkSnapshotPages(state: EnumerationCheckpoint): Boolean {
+        val saved = state.nativePosition(relative)
+        var cursor = saved
+        do {
+            work.check()
+            checkDirectory()
+            val reader = DarwinDirectoryPages.open(path)
+            if (reader == null) {
+                if (cursor != null) throw TraversalChanged("Native directory cursor is no longer supported")
+                return false
+            }
+            val page = reader.use {
+                if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
+                    throw TraversalChanged("Native directory continuation no longer matches its preceding page")
+                }
+                it.read(cursor?.next ?: 0L)
+            } ?: return true
+            for (name in page.second) walkChild(path.resolve(name), uncached = true)
+            checkDirectory()
+            state.advanceNativePosition(relative, page.first)
+            cursor = page.first
+        } while (true)
+    }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
         cached.use {
@@ -1004,6 +1028,8 @@ private fun walkListed(
         }
     } else if (checkpoint.offset != 0L) {
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
+    } else if (snapshot && enumeration != null && walkSnapshotPages(enumeration)) {
+        // All pages were consumed, including a positive end-of-directory read.
     } else if (native) {
         var persisted = false
         readNativeListing(path, work, stream = {

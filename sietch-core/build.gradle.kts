@@ -24,6 +24,7 @@ dependencies {
 
     // SQLite for ContentLocationRegistry
     implementation("org.xerial:sqlite-jdbc:3.47.1.0")
+    implementation("net.java.dev.jna:jna:5.17.0")
 
     testImplementation(kotlin("test"))
 }

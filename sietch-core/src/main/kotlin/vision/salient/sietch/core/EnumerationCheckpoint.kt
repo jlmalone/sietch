@@ -47,6 +47,11 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             """.trimIndent())
             it.executeUpdate("DROP TABLE IF EXISTS traversal_files")
             it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_native_positions (
+                    path TEXT PRIMARY KEY, start INTEGER NOT NULL, next INTEGER NOT NULL, digest TEXT NOT NULL
+                )
+            """.trimIndent())
+            it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_output (
                     sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
                 )
@@ -154,7 +159,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         resetTraversal()
         // Invalidate the old epoch before deleting its rows. A budget stop
         // leaves only disposable rows, and the next cycle resumes clearing them.
-        for (table in listOf("traversal_directories", workingTable)) {
+        for (table in listOf("traversal_directories", "traversal_native_positions", workingTable)) {
             do {
                 check()
                 val deleted = connection.createStatement().use {
@@ -204,6 +209,28 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         directoryOffset.setLong(1, offset)
         directoryOffset.setString(2, path)
         if (directoryOffset.executeUpdate() != 1) throw IOException("Directory checkpoint is missing")
+        if (++pending >= 256) flush()
+    }
+
+    fun nativePosition(path: String): DarwinDirectoryCursor? =
+        connection.prepareStatement("SELECT start, next, digest FROM traversal_native_positions WHERE path=?").use {
+            it.setString(1, path)
+            it.executeQuery().use { rows ->
+                if (rows.next()) DarwinDirectoryCursor(rows.getLong(1), rows.getLong(2), rows.getString(3)) else null
+            }
+        }
+
+    fun advanceNativePosition(path: String, cursor: DarwinDirectoryCursor) {
+        connection.prepareStatement("""
+            INSERT INTO traversal_native_positions(path, start, next, digest) VALUES (?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET start=excluded.start, next=excluded.next, digest=excluded.digest
+        """.trimIndent()).use {
+            it.setString(1, path)
+            it.setLong(2, cursor.start)
+            it.setLong(3, cursor.next)
+            it.setString(4, cursor.digest)
+            it.executeUpdate()
+        }
         if (++pending >= 256) flush()
     }
 
