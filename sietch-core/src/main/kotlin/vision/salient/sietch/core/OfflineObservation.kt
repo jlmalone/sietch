@@ -98,15 +98,16 @@ private data class PartialFileHash(
 )
 
 private class ObservationCheckpoint(private val path: Path) {
-    private val files = linkedMapOf<String, ObservedFile>()
     private val partialPath = path.resolveSibling("partial-sha256.json")
     private var pending = 0
 
-    init {
+    private val files by lazy {
+        val loaded = linkedMapOf<String, ObservedFile>()
         if (Files.isRegularFile(path, NOFOLLOW_LINKS) && Files.size(path) <= MAX_BYTES) {
             val saved = runCatching { Json.decodeFromString<List<ObservedFile>>(Files.readString(path)) }.getOrNull()
-            saved?.takeLast(MAX_ENTRIES)?.forEach { files[it.relativePath] = it }
+            saved?.takeLast(MAX_ENTRIES)?.forEach { loaded[it.relativePath] = it }
         }
+        loaded
     }
 
     fun find(path: String): ObservedFile? = files[path]
@@ -1064,9 +1065,9 @@ private fun collectObservation(
             if (expected.device != device) return FileVisitResult.CONTINUE
             val (fingerprint, size) = expected
             val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
-            val cached = sequenceOf(previousFile?.takeIf { reusePublished }, checkpoint.find(path)?.takeIf { mountScope == null })
-                .filterNotNull()
-                .firstOrNull { it.fingerprint == fingerprint && it.size == size }
+            val cached = previousFile?.takeIf { reusePublished && it.fingerprint == fingerprint && it.size == size }
+                ?: (if (mountScope == null) checkpoint.find(path) else null)
+                    ?.takeIf { it.fingerprint == fingerprint && it.size == size }
                 ?: enumeration?.observed(path)?.takeIf { it.fingerprint == fingerprint && it.size == size }
             val observed = cached ?: ObservedFile(
                 path, hashObservedFile(file, path, expected, work, checkpoint, mountScope),
