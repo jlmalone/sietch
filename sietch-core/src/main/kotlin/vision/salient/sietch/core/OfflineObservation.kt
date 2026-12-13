@@ -279,12 +279,12 @@ private fun collectObservation(
     val rules = SietchIgnoreChain.create()
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
     val directories = mutableMapOf<Path, String>()
-    val ignoreObservations = mutableMapOf<Path, Pair<String, Long>?>()
+    val ignoreObservations = mutableMapOf<Path, ChangeIndicators?>()
 
-    fun ignoreIndicators(path: Path): Pair<String, Long>? {
+    fun ignoreIndicators(path: Path): ChangeIndicators? {
         if (Files.notExists(path, NOFOLLOW_LINKS)) return null
         val indicators = changeIndicators(path, regularOnly = true)
-        if (indicators.second > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
+        if (indicators.size > MAX_IGNORE_FILE_BYTES) throw IOException("Ignore rules exceed the read limit")
         return indicators
     }
 
@@ -297,10 +297,11 @@ private fun collectObservation(
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
             visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
-            if (Files.getAttribute(dir, "unix:dev", NOFOLLOW_LINKS) != device)
+            val indicators = changeIndicators(dir)
+            if (indicators.device != device)
                 throw IOException("Nested mount prevents complete enumeration")
 
-            directories[dir] = changeIndicators(dir).first
+            directories[dir] = indicators.fingerprint
             val ignoreFile = dir.resolve(".sietchignore")
             val before = ignoreIndicators(ignoreFile)
             ignoreObservations[ignoreFile] = before
@@ -309,7 +310,7 @@ private fun collectObservation(
                     it.readNBytes(MAX_IGNORE_FILE_BYTES + 1)
                 }
                 work.check()
-                if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.second) {
+                if (bytes.size > MAX_IGNORE_FILE_BYTES || bytes.size.toLong() != before.size) {
                     throw IOException("Ignore rules changed during scan or exceeded the read limit")
                 }
                 val parsed = SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() })
@@ -330,19 +331,20 @@ private fun collectObservation(
             visit(file, attrs, directory = false)
             val relative = root.relativize(file)
             if (!attrs.isRegularFile || file.fileName.toString() == ".sietchignore" ||
-                rules.isIgnored(relative) || Files.getAttribute(file, "unix:dev", NOFOLLOW_LINKS) != device
+                rules.isIgnored(relative)
             ) return FileVisitResult.CONTINUE
 
             val path = relative.toString()
-            val (fingerprint, size) = changeIndicators(file)
+            val expected = changeIndicators(file, regularOnly = true)
+            if (expected.device != device) return FileVisitResult.CONTINUE
+            val (fingerprint, size) = expected
             val cached = sequenceOf(previousFiles[path], checkpoint.find(path)).filterNotNull()
                 .firstOrNull { it.fingerprint == fingerprint && it.size == size }
                 ?: enumeration?.observed(path)?.takeIf { it.fingerprint == fingerprint && it.size == size }
             val observed = cached ?: ObservedFile(
-                path, hashObservedFile(file, path, fingerprint, size, work, checkpoint),
+                path, hashObservedFile(file, path, expected, work, checkpoint),
                 size, fingerprint, Instant.now().toString(),
             )
-            if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
             if (cached == null) {
                 if (enumeration == null) checkpoint.record(observed)
                 else enumeration.record(observed)
@@ -374,7 +376,7 @@ private fun collectObservation(
     val validatePublication = {
         for ((directory, indicators) in directories) {
             work.check()
-            if (changeIndicators(directory).first != indicators) throw IOException("Directory changed during scan")
+            if (changeIndicators(directory).fingerprint != indicators) throw IOException("Directory changed during scan")
         }
         for ((ignoreFile, indicators) in ignoreObservations) {
             work.check()
@@ -415,7 +417,7 @@ private fun walkListed(
         return
     }
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
-    val identity = changeIndicators(path).first
+    val identity = changeIndicators(path).fingerprint
     val relative = root.relativize(path).toString()
     val preferred = resume?.takeIf { it != path && it.startsWith(path) }
         ?.let { path.resolve(path.relativize(it).getName(0)) }
@@ -430,7 +432,7 @@ private fun walkListed(
     }
     work.nextEntry = path
     fun checkDirectory() {
-        if (changeIndicators(path).first != identity) throw IOException("Directory changed during enumeration")
+        if (changeIndicators(path).fingerprint != identity) throw IOException("Directory changed during enumeration")
     }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
@@ -524,7 +526,7 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         Files.deleteIfExists(path)
         throw error
     }
-    private val output = Channels.newOutputStream(channel)
+    private val output = Channels.newOutputStream(channel).buffered(64 * 1024)
     var size = 0L
         private set
     private var closed = false
@@ -537,6 +539,7 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
     }
 
     fun rewind(): InputStream {
+        output.flush()
         channel.position(0)
         return Channels.newInputStream(channel)
     }
@@ -545,7 +548,7 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         if (closed) return
         closed = true
         try {
-            channel.close()
+            output.close()
         } finally {
             work.releaseListingSpool(size)
             Files.deleteIfExists(path)
@@ -641,17 +644,16 @@ private fun copyNativeListing(path: Path, work: ObservationWork, write: (ByteArr
 private fun hashObservedFile(
     file: Path,
     relativePath: String,
-    fingerprint: String,
-    size: Long,
+    expected: ChangeIndicators,
     work: ObservationWork,
     checkpoint: ObservationCheckpoint,
 ): String {
+    val (fingerprint, size) = expected
     val partial = checkpoint.partial(relativePath, fingerprint, size)
     val restored = partial?.let { runCatching { SHA256Digest(it.digestState) }.getOrNull() }
     val digest = restored ?: SHA256Digest()
     var offset = if (restored == null) 0L else requireNotNull(partial).offset
     var persisted = offset
-    val expected = fingerprint to size
     fun persistProgress() {
         if (offset <= persisted || offset >= size) return
         if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
@@ -687,14 +689,17 @@ private fun hashObservedFile(
     return hash.joinToString("") { "%02x".format(it) }
 }
 
+private data class ChangeIndicators(val fingerprint: String, val size: Long, val device: Any?)
+
 /** Reuse requires matching device, inode, ctime, mtime and size at the same relative name. */
-private fun changeIndicators(path: Path, regularOnly: Boolean = false): Pair<String, Long> {
+private fun changeIndicators(path: Path, regularOnly: Boolean = false): ChangeIndicators {
     val attrs = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile,isDirectory", NOFOLLOW_LINKS)
     if (attrs["isRegularFile"] != true && (regularOnly || attrs["isDirectory"] != true))
         throw IOException("Unsupported file type")
     val ctime = attrs["ctime"] as FileTime
     val mtime = attrs["lastModifiedTime"] as FileTime
-    return listOf(attrs["dev"], attrs["ino"], ctime, mtime).joinToString(":") to (attrs["size"] as Long)
+    val device = attrs["dev"]
+    return ChangeIndicators(listOf(device, attrs["ino"], ctime, mtime).joinToString(":"), attrs["size"] as Long, device)
 }
 
 private fun replaceObservation(target: Path, contents: String) {
