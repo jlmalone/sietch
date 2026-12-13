@@ -394,7 +394,6 @@ private data class PublicationEvidence(
         val epoch = directoryEpoch
         val snapshot = snapshotIdentity
         val saved = if (progress != null && snapshot != null && epoch != null) {
-            requireSnapshot(root, work)
             if (Files.isRegularFile(progress, NOFOLLOW_LINKS) && Files.size(progress) <= 16_384) {
                 readValidationProgress(progress, DirectoryValidationProgress.serializer(), work)
                     ?.takeIf {
@@ -506,9 +505,8 @@ private data class PublicationEvidence(
                     if (apfsSnapshot == null) {
                         requireSnapshot(checkedRoot(resolveRoot), work)
                     } else {
-                        // The full UUID lookup gates resume and publication. Between
-                        // those checks, confirm the attachment of every directory
-                        // and the root without running diskutil for each page.
+                        // File validation and publication establish the full UUID.
+                        // Check the attachment before saving each directory page.
                         requireApfsAttachment(checkedRoot { root })
                     }
                     saveProgress(page.last().path, pageSize)
