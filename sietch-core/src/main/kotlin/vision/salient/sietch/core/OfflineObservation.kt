@@ -684,7 +684,9 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             throw FileEvidenceChanged(file.path)
         }
     }
-    val workers = if (!resumable && fileCount >= 128) Executors.newFixedThreadPool(4) { task ->
+    val workerCount = 4
+    val batchSize = 128
+    val workers = if (!resumable && fileCount >= batchSize) Executors.newFixedThreadPool(workerCount) { task ->
         Thread(task, "sietch-file-validation").apply {
             isDaemon = true
             priority = Thread.MIN_PRIORITY
@@ -700,7 +702,8 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             channel.position(cursor.offset)
             DataInputStream(Channels.newInputStream(channel).buffered(64 * 1024)).use { input ->
                 while (cursor.checkedFiles < fileCount) {
-                    val count = if (workers == null) 1 else minOf(16, fileCount - cursor.checkedFiles)
+                    // Amortize submissions and joins across each bounded live batch.
+                    val count = if (workers == null) 1 else minOf(batchSize, fileCount - cursor.checkedFiles)
                     var offset = cursor.offset
                     val batch = List(count) {
                         work.entry(directory = false, charge = resumable)
@@ -720,10 +723,10 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                     if (workers == null) {
                         validateFile(batch.single())
                     } else {
-                        val tasks = (0 until minOf(4, count)).map { worker ->
+                        val tasks = (0 until minOf(workerCount, count)).map { worker ->
                             workers.submit(Callable<List<String>> {
                                 buildList {
-                                    for (index in worker until count step 4) {
+                                    for (index in worker until count step workerCount) {
                                         try {
                                             validateFile(batch[index])
                                         } catch (changed: FileEvidenceChanged) {
