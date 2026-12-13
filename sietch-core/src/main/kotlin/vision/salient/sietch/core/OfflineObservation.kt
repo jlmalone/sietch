@@ -980,6 +980,12 @@ private fun <T : Any> observeRootResult(
             val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
             enumeration.use checkpointUse@ {
                 try {
+                    Files.newDirectoryStream(state, "directory-listing-*.tmp").use { abandoned ->
+                        for (path in abandoned) {
+                            work.check()
+                            if (Files.isRegularFile(path, NOFOLLOW_LINKS)) Files.deleteIfExists(path)
+                        }
+                    }
                     val currentIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
                     if (currentIdentity != null && enumeration != null) {
                         val recovered = recoverPublicationCommit(
@@ -1954,7 +1960,9 @@ private fun walkListed(
             checkDirectory()
             val spill = spool
             if (spill != null) {
-                persisted = enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
+                val retained = enumeration?.recordCompletedSpool(relative, identity, spill.size, spill::retain) == true
+                persisted = retained ||
+                    enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
                 checkDirectory()
                 visitListing(spill.rewind(), persisted)
             } else {
@@ -1980,7 +1988,7 @@ private fun walkListed(
 private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
     private val path = Files.createTempFile(work.state, "directory-listing-", ".tmp")
     private val channel = try {
-        FileChannel.open(path, READ, WRITE, DELETE_ON_CLOSE, NOFOLLOW_LINKS)
+        FileChannel.open(path, READ, WRITE, NOFOLLOW_LINKS)
     } catch (error: IOException) {
         Files.deleteIfExists(path)
         throw error
@@ -2001,6 +2009,12 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         output.flush()
         channel.position(0)
         return Channels.newInputStream(channel)
+    }
+
+    fun retain(destination: Path) {
+        output.flush()
+        channel.force(true)
+        Files.move(path, destination, ATOMIC_MOVE, REPLACE_EXISTING)
     }
 
     override fun close() {

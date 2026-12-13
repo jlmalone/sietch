@@ -14,6 +14,8 @@ import java.sql.DriverManager
 
 /** Private entry-budget progress. Every entry is still revisited and validated before publication. */
 internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
+    private val completedSpool = path.toAbsolutePath().resolveSibling("completed-directory-listing.spool")
+
     init {
         val ownerOnly = PosixFilePermissions.fromString("rw-------")
         try {
@@ -37,6 +39,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listings (path TEXT PRIMARY KEY, identity TEXT NOT NULL, bytes INTEGER NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS large_listing_pages (path TEXT NOT NULL, ordinal INTEGER NOT NULL, page BLOB NOT NULL, PRIMARY KEY(path, ordinal))")
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS completed_listing_spool (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL, identity TEXT NOT NULL,
+                    bytes INTEGER NOT NULL, file_identity TEXT NOT NULL
+                )
+            """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS checkpoint_root (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
             it.executeUpdate("CREATE TEMP TABLE used_listings (path TEXT PRIMARY KEY)")
             it.executeUpdate("""
@@ -142,8 +150,10 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             connection.createStatement().use {
                 it.executeUpdate("DELETE FROM checkpoint_root")
                 it.executeUpdate("DELETE FROM used_listings")
+                it.executeUpdate("DELETE FROM completed_listing_spool")
             }
             connection.commit()
+            Files.deleteIfExists(completedSpool)
             pending = 0
             boundRoot = null
             listingBytes = null
@@ -364,7 +374,17 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setString(1, path)
             if (it.executeUpdate() != 1) throw IOException("Directory checkpoint is missing")
         }
-        if (++pending >= 256) flush()
+        val released = connection.prepareStatement("DELETE FROM completed_listing_spool WHERE id=1 AND path=?").use {
+            it.setString(1, path)
+            it.executeUpdate() != 0
+        }
+        if (released) {
+            pending++
+            flush()
+            Files.deleteIfExists(completedSpool)
+        } else if (++pending >= 256) {
+            flush()
+        }
     }
 
     private val stageFile = connection.prepareStatement("""
@@ -529,6 +549,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private fun repairSubtree(path: String, check: () -> Unit) {
+        val spoolOwner = connection.createStatement().use {
+            it.executeQuery("SELECT path FROM completed_listing_spool WHERE id=1").use { rows ->
+                if (rows.next()) rows.getString(1) else null
+            }
+        }
+        if (spoolOwner != null && (path.isEmpty() || spoolOwner == path || spoolOwner.startsWith("$path/"))) {
+            discardCompletedSpool(spoolOwner)
+        }
         for (table in traversalTables()) {
             // Streaming preference is a retry decision, independent of the
             // listing evidence this repair invalidates.
@@ -577,6 +605,20 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     fun listing(path: String, identity: String): InputStream? {
+        val spool = connection.prepareStatement("SELECT bytes,file_identity FROM completed_listing_spool WHERE id=1 AND path=? AND identity=?").use {
+            it.setString(1, path)
+            it.setString(2, identity)
+            it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) to rows.getString(2) else null }
+        }
+        if (spool != null) {
+            if (spool.first !in 1..LISTING_LIMIT || !Files.isRegularFile(completedSpool, NOFOLLOW_LINKS) ||
+                Files.size(completedSpool) != spool.first || stagedIdentity(completedSpool) != spool.second
+            ) {
+                discardCompletedSpool(path)
+                throw DirectoryEvidenceChanged(path)
+            }
+            return Files.newInputStream(completedSpool, NOFOLLOW_LINKS)
+        }
         val small = connection.prepareStatement("SELECT listing FROM native_listings WHERE path = ? AND identity = ?").use {
             it.setString(1, path)
             it.setString(2, identity)
@@ -647,6 +689,39 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 return skipped
             }
         }
+    }
+
+    fun recordCompletedSpool(path: String, identity: String, size: Long, install: (Path) -> Unit): Boolean {
+        if (size !in 1..LISTING_LIMIT) return false
+        val owner = connection.createStatement().use {
+            it.executeQuery("SELECT path FROM completed_listing_spool WHERE id=1").use { rows ->
+                if (rows.next()) rows.getString(1) else null
+            }
+        }
+        if (owner != null && owner != path) return false
+        if (owner == path) discardCompletedSpool(path)
+        install(completedSpool)
+        require(Files.size(completedSpool) == size) { "Incomplete directory spool" }
+        connection.prepareStatement("INSERT INTO completed_listing_spool VALUES (1,?,?,?,?)").use {
+            it.setString(1, path)
+            it.setString(2, identity)
+            it.setLong(3, size)
+            it.setString(4, stagedIdentity(completedSpool))
+            it.executeUpdate()
+        }
+        pending++
+        flush()
+        return true
+    }
+
+    private fun discardCompletedSpool(path: String) {
+        connection.prepareStatement("DELETE FROM completed_listing_spool WHERE id=1 AND path=?").use {
+            it.setString(1, path)
+            it.executeUpdate()
+        }
+        pending++
+        flush()
+        Files.deleteIfExists(completedSpool)
     }
 
     private fun listingTotalAfterReplacement(path: String, size: Long): Long {

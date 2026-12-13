@@ -115,6 +115,13 @@ Sietch repeats the preceding-page check whenever it reopens a descriptor.
 If a native cursor is rejected, Sietch repairs that directory subtree and
 uses streaming enumeration there on retry. Writable volumes still require
 the final directory evidence pass in one cycle.
+
+When a portable listing finishes capturing a large directory, Sietch
+can retain one completed spool of up to 64 MiB per enrolled root.
+Traversal can resume from the saved byte position without copying the
+completed listing into SQLite. The spool is discarded if its evidence
+changes or traversal finishes. A listing that cannot reach end of
+directory within the capture budget still needs a resumable native reader.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
 
 Linux exFAT, F2FS and XFS roots can use native listing checkpoints when the kernel provides
