@@ -2163,7 +2163,13 @@ private fun walkListed(
             }
         }
     } else if (enumeration?.streamsNativeListing(relative) == true) {
-        val linuxDirectory = if (work.canStartNativeListing()) linuxFindDirectory(path) else null
+        val portableEntries = enumeration.listingPrefix(relative, native = false)?.entries ?: 0L
+        val nativeEntries = enumeration.listingPrefix(relative, native = true)?.entries ?: 0L
+        // A native slot may become free again after a Java fallback. Keep the
+        // reader with the most completed work so its saved prefix is reused.
+        val linuxDirectory = if (nativeEntries >= portableEntries && work.canStartNativeListing()) {
+            linuxFindDirectory(path)
+        } else null
         if (linuxDirectory != null) {
             if (linuxDirectory.fingerprint != identity ||
                 (mountScope != null && linuxDirectory.mountId.toString() != mountScope.substringAfterLast('/'))
