@@ -1562,7 +1562,7 @@ private fun walkListed(
     fun walkNativePages(state: EnumerationCheckpoint, backend: DirectoryPageBackend): Boolean {
         val saved = state.nativePosition(relative)
         var cursor = saved
-        do {
+        while (true) {
             work.check()
             checkDirectory()
             val reader = NativeDirectoryPages.open(path, backend)
@@ -1570,18 +1570,31 @@ private fun walkListed(
                 if (cursor != null) throw NativeCursorUnavailable("Native directory cursor is no longer supported")
                 return false
             }
-            val page = reader.use {
+            val pages = reader.use {
                 if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
                     throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
-                if (backend.usesTerminalCursor && cursor?.next == Long.MAX_VALUE) return true
-                it.read(cursor?.next ?: 0L)
-            } ?: return true
-            for (name in page.second) walkChild(path.resolve(name), uncached = true)
-            checkDirectory()
-            state.advanceNativePosition(relative, page.first)
-            cursor = page.first
-        } while (true)
+                // Close the descriptor before descending into children. Read
+                // a bounded batch so large directories need fewer reopens.
+                buildList {
+                    var next = cursor?.next ?: 0L
+                    for (index in 0 until 8) {
+                        work.check()
+                        if (backend.usesTerminalCursor && next == Long.MAX_VALUE) break
+                        val page = reader.read(next) ?: break
+                        add(page)
+                        next = page.first.next
+                    }
+                }
+            }
+            if (pages.isEmpty()) return true
+            for ((position, names) in pages) {
+                for (name in names) walkChild(path.resolve(name), uncached = true)
+                checkDirectory()
+                state.advanceNativePosition(relative, position)
+                cursor = position
+            }
+        }
     }
     val cached = enumeration?.listing(relative, identity)
     if (cached != null) {
