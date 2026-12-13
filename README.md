@@ -56,7 +56,9 @@ root or changed directory and ignore evidence invalidates saved progress.
 When the cache fills, new listings can reclaim space from completed
 directories and prior scans. Listings for unfinished directories stay pinned.
 If a listing exceeds cache capacity, that directory still uses a streaming
-walk. Completed child subtrees remain reusable.
+walk. Native macOS listings stream the spool prefix and remaining entries
+together when the spool fills. Completed child subtrees remain reusable.
+An uncached directory still needs a complete enumeration before publication.
 
 After traversal, Sietch assembles the candidate from ordered database pages.
 It checkpoints how much of the observation and validation index is durable,

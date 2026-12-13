@@ -17,6 +17,7 @@ import java.io.FilterOutputStream
 import java.io.FilterInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.SequenceInputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.Channels
@@ -149,6 +150,17 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
     private var newEntries = 0L
     private var bytesHashed = 0L
     private var listingSpoolBytes = 0L
+    private var nativeListings = 0
+
+    fun <T> nativeListing(action: () -> T): T {
+        if (nativeListings >= 8) throw ObservationBudgetReached("Nested native listing budget exhausted")
+        nativeListings++
+        try {
+            return action()
+        } finally {
+            nativeListings--
+        }
+    }
 
     fun reserveListingSpool(bytes: Int): Boolean {
         if (listingSpoolBytes + bytes > 64L * 1024 * 1024) return false
@@ -835,7 +847,10 @@ private fun walkListed(
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
     } else if (native) {
         var persisted = false
-        readNativeListing(path, work) { file, size ->
+        readNativeListing(path, work, stream = {
+            checkDirectory()
+            visitListing(it, persisted = false)
+        }) { file, size ->
             checkDirectory()
             if (size <= MAX_DIRECTORY_LISTING_BYTES) {
                 val listing = Channels.newInputStream(file).readNBytes(size.toInt())
@@ -1006,20 +1021,38 @@ private fun appendListingNameBytes(name: ByteArrayOutputStream, buffer: ByteArra
     name.write(buffer, offset, length)
 }
 
-private fun readNativeListing(path: Path, work: ObservationWork, consume: (FileChannel, Long) -> Unit) {
+private fun readNativeListing(
+    path: Path, work: ObservationWork, stream: (InputStream) -> Unit, consume: (FileChannel, Long) -> Unit,
+) {
     val spool = Files.createTempFile(work.state, "native-listing-", ".tmp")
     var bytes = 0L
     try {
         FileChannel.open(spool, READ, WRITE, DELETE_ON_CLOSE, NOFOLLOW_LINKS).use { file ->
             val output = Channels.newOutputStream(file)
-            copyNativeListing(path, work) { buffer, length ->
-                if (!work.reserveListingSpool(length)) throw IOException("Native directory listing spool budget exhausted")
-                bytes += length
-                output.write(buffer, 0, length)
+            val spooled = work.nativeListing {
+                withNativeListing(path, work) { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var length = input.read(buffer)
+                    while (length >= 0) {
+                        work.check()
+                        if (!work.reserveListingSpool(length)) {
+                            file.position(0)
+                            val remainder = SequenceInputStream(buffer.inputStream(0, length), input)
+                            SequenceInputStream(Channels.newInputStream(file), remainder).use(stream)
+                            return@withNativeListing false
+                        }
+                        bytes += length
+                        output.write(buffer, 0, length)
+                        length = input.read(buffer)
+                    }
+                    true
+                }
             }
-            work.check()
-            file.position(0)
-            consume(file, bytes)
+            if (spooled) {
+                work.check()
+                file.position(0)
+                consume(file, bytes)
+            }
         }
     } finally {
         work.releaseListingSpool(bytes)
@@ -1027,7 +1060,7 @@ private fun readNativeListing(path: Path, work: ObservationWork, consume: (FileC
     }
 }
 
-private fun copyNativeListing(path: Path, work: ObservationWork, write: (ByteArray, Int) -> Unit) {
+private fun <T> withNativeListing(path: Path, work: ObservationWork, read: (InputStream) -> T): T {
     val listingMillis = work.nativeListingMillis()
     val process = ProcessBuilder(
         "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
@@ -1037,20 +1070,13 @@ private fun copyNativeListing(path: Path, work: ObservationWork, write: (ByteArr
         override fun run() { process.destroyForcibly() }
     }, listingMillis)
     try {
-        process.inputStream.use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                work.check()
-                val count = input.read(buffer)
-                if (count < 0) break
-                write(buffer, count)
-            }
-        }
+        val result = process.inputStream.use(read)
         if (!process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
             process.exitValue() != 0
         )
             throw IOException("Native directory enumeration did not complete")
         work.check()
+        return result
     } finally {
         timer.cancel()
         if (process.isAlive) process.destroyForcibly()
