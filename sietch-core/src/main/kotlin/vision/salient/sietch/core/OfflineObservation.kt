@@ -1305,9 +1305,9 @@ private fun mountedBtrfsSnapshot(path: Path, work: ObservationWork): String? {
     if (System.getProperty("os.name") != "Linux") return null
     work.check()
     val identity = try {
-        val mountScope = linuxMountScope(path)
         val store = Files.getFileStore(path)
         if (store.type() != "btrfs" || !store.isReadOnly) return null
+        val mountScope = linuxMountScope(path) ?: return null
         val backend = DirectoryPageBackend.forFilesystem("Linux", "btrfs", System.getProperty("os.arch")) ?: return null
         val mountTableLimit = 512 * 1024
         val mounts = Files.newInputStream(Path.of("/proc/self/mountinfo")).use { it.readNBytes(mountTableLimit + 1) }
@@ -1319,12 +1319,10 @@ private fun mountedBtrfsSnapshot(path: Path, work: ObservationWork): String? {
             .filter { it.isNotEmpty() }.map { it.split(' ', limit = 6).getOrNull(4) ?: throw IOException("Invalid mount table") }
         if (mountPoints.any { it != root && it.startsWith(descendants) }) return null
         val snapshot = NativeDirectoryPages.open(path, backend)?.use { it.btrfsSnapshotIdentity() } ?: return null
-        if (mountScope != null && linuxMountScope(path) != mountScope) return null
+        if (linuxMountScope(path) != mountScope) return null
         val currentStore = Files.getFileStore(path)
         if (currentStore.type() != "btrfs" || !currentStore.isReadOnly) return null
-        // Where statx supplies a unique mount ID, a remount cannot reuse
-        // validation collected under an earlier attachment of the snapshot.
-        if (mountScope == null) snapshot else "$snapshot/$mountScope"
+        "$snapshot/$mountScope"
     } catch (_: IOException) {
         null
     } catch (_: IllegalArgumentException) {

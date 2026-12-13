@@ -118,9 +118,9 @@ Read-only Linux FAT and NTFS3 mounts with unique mount IDs can also resume
 native directory paging. Writable mounts of those filesystems use portable
 enumeration.
 
-Read-only Btrfs snapshot validation also binds its saved progress to the
-mount and boot on kernels that provide a unique mount ID. A remount on those
-kernels requires fresh validation of the snapshot.
+Resuming Btrfs snapshot validation requires a unique mount ID and boot
+identity. A remount or reboot requires fresh validation of the snapshot.
+Without that evidence, final validation must finish within one scan cycle.
 
 Sietch can also resume final validation on Linux when the enrolled root is the
 root of a dedicated read-only ZFS snapshot mount, the kernel supplies a unique
@@ -144,8 +144,8 @@ fallback. Directory identity and final validation still gate publication.
 [Apple NTFS directory implementation](https://raw.githubusercontent.com/apple-oss-distributions/ntfs/main/kext/ntfs_dir.c)
 
 Linux can checkpoint final validation on Btrfs snapshot roots mounted read-only
-without nested mounts. The kernel must identify a read-only snapshot with a
-stable UUID, tree ID and generation before earlier validation pages can be reused.
+without nested mounts. Before reusing earlier validation pages Sietch checks
+the snapshot UUID, tree ID and generation as well as the mount and boot identity.
 [Btrfs subvolumes and snapshots](https://btrfs.readthedocs.io/en/latest/Subvolumes.html)
 
 For `sietch observe` on Linux, set `volumeUuid` and `partitionUuid` to the UUID
