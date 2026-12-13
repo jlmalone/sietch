@@ -42,8 +42,11 @@ import java.util.HexFormat
 import java.util.Timer
 import java.util.TimerTask
 import java.util.UUID
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -277,6 +280,24 @@ private class FileEvidenceChanged(val relativeFile: String) : TraversalChanged("
 
 private class FileBatchEvidenceChanged(val relativeFiles: List<String>) : TraversalChanged("Staged file evidence changed")
 
+private fun validateBatch(
+    workers: ExecutorService, parallelism: Int, count: Int, work: ObservationWork, validate: (Int) -> Unit,
+) {
+    val completed = ExecutorCompletionService<Unit>(workers)
+    val workerCount = minOf(parallelism, count)
+    repeat(workerCount) { worker ->
+        completed.submit(Callable {
+            for (index in worker until count step workerCount) validate(index)
+        })
+    }
+    repeat(workerCount) {
+        val result = completed.poll()
+            ?: completed.poll(work.remainingScanNanos(), TimeUnit.NANOSECONDS)
+            ?: throw TimeoutException()
+        result.get()
+    }
+}
+
 private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception): Boolean {
     when (failure) {
         is DirectoryEvidenceChanged -> repairDirectory(failure.relativeDirectory)
@@ -507,18 +528,13 @@ private data class PublicationEvidence(
                     page.forEach(::validateDirectory)
                 } else {
                     workersStarted = true
-                    val tasks = (0 until 4).map { worker ->
-                        workers.submit {
-                            for (index in worker until page.size step 4) {
-                                try {
-                                    validateDirectory(page[index])
-                                } catch (changed: DirectoryEvidenceChanged) {
-                                    changedDirectories.add(changed.relativeDirectory)
-                                }
-                            }
+                    validateBatch(workers, 4, page.size, work) { index ->
+                        try {
+                            validateDirectory(page[index])
+                        } catch (changed: DirectoryEvidenceChanged) {
+                            changedDirectories.add(changed.relativeDirectory)
                         }
                     }
-                    tasks.forEach { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
                     val changed = changedDirectories.toList()
                     if (changed.isNotEmpty()) throw DirectoryBatchEvidenceChanged(changed)
                 }
@@ -848,18 +864,13 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                     if (workers == null || count == 1) {
                         pending.evidence.validateFile(root, batch.single(), work)
                     } else {
-                        val tasks = (0 until minOf(workerCount, count)).map { worker ->
-                            workers.submit {
-                                for (index in worker until count step workerCount) {
-                                    try {
-                                        pending.evidence.validateFile(root, batch[index], work)
-                                    } catch (changed: FileEvidenceChanged) {
-                                        changedFiles.add(changed.relativeFile)
-                                    }
-                                }
+                        validateBatch(workers, workerCount, count, work) { index ->
+                            try {
+                                pending.evidence.validateFile(root, batch[index], work)
+                            } catch (changed: FileEvidenceChanged) {
+                                changedFiles.add(changed.relativeFile)
                             }
                         }
-                        tasks.forEach { it.get(work.remainingScanNanos(), TimeUnit.NANOSECONDS) }
                         val changed = changedFiles.toList()
                         if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
                     }
