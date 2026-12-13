@@ -898,6 +898,7 @@ private fun validatePendingFiles(
         var activeBatch = 0
         val changedFiles = ConcurrentLinkedQueue<String>()
         val sealScope = pending.evidence.mountScope?.takeIf { mixed }
+        val sealEpoch = pending.evidence.directoryEpoch
         fun validate(records: List<PublicationFile>, sealed: BooleanArray = BooleanArray(records.size), saveSeals: Boolean = false) {
             val remaining = records.indices.filterNot { sealed[it] }
             if (workers == null || remaining.size <= 1) {
@@ -916,11 +917,11 @@ private fun validatePendingFiles(
                 val changed = changedFiles.toList()
                 if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
             }
-            if (saveSeals && sealScope != null && checkpoint != null) {
+            if (saveSeals && sealScope != null && sealEpoch != null && checkpoint != null) {
                 for (index in remaining) {
                     if (sealed[index]) {
                         val file = records[index]
-                        checkpoint.recordSealedFileProof(file.path, file.fingerprint, file.size, sealScope)
+                        checkpoint.recordSealedFileProof(file.path, file.fingerprint, file.size, sealScope, sealEpoch)
                     }
                 }
             }
@@ -962,8 +963,9 @@ private fun validatePendingFiles(
                             repeat(available) {
                                 work.check()
                                 val (record, length) = input.readPublicationFileRecord(size - offset)
-                                val reused = sealScope != null &&
-                                    checkpoint?.hasSealedFileProof(record.path, record.fingerprint, record.size, sealScope) == true
+                                val reused = sealScope != null && sealEpoch != null && checkpoint?.hasSealedFileProof(
+                                    record.path, record.fingerprint, record.size, sealScope, sealEpoch,
+                                ) == true
                                 val charge = resumable && !reused
                                 if (charge && work.entryAllowance(1) == 0) return@buildList
                                 work.entry(directory = false, charge = charge)

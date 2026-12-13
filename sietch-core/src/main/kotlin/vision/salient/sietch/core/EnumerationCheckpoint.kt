@@ -97,6 +97,12 @@ internal class EnumerationCheckpoint(
                 )
             """.trimIndent())
             it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_sealed_proofs (
+                    path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, size INTEGER NOT NULL,
+                    mount_scope TEXT NOT NULL, epoch TEXT NOT NULL
+                )
+            """.trimIndent())
+            it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_output (
                     sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
                 )
@@ -430,27 +436,29 @@ internal class EnumerationCheckpoint(
         "traversal_directories", "traversal_native_positions", "traversal_native_page_progress", "traversal_streaming_listings",
         "traversal_rejected_native_directories",
         prefixTable(false), prefixTable(true), "traversal_stalled_prefixes", "traversal_capture_queue",
-        "traversal_sealed_files", workingTable,
+        "traversal_sealed_files", "traversal_sealed_proofs", workingTable,
     )
 
     private val sealedLookup = connection.prepareStatement("""
-        SELECT 1 FROM traversal_sealed_files WHERE path=? AND fingerprint=? AND size=? AND mount_scope=?
+        SELECT 1 FROM traversal_sealed_proofs WHERE path=? AND fingerprint=? AND size=? AND mount_scope=? AND epoch=?
     """.trimIndent())
-    private val sealedInsert = connection.prepareStatement("INSERT OR REPLACE INTO traversal_sealed_files VALUES (?,?,?,?)")
+    private val sealedInsert = connection.prepareStatement("INSERT OR REPLACE INTO traversal_sealed_proofs VALUES (?,?,?,?,?)")
 
-    fun hasSealedFileProof(path: String, fingerprint: String, size: Long, scope: String): Boolean {
+    fun hasSealedFileProof(path: String, fingerprint: String, size: Long, scope: String, epoch: String): Boolean {
         sealedLookup.setString(1, path)
         sealedLookup.setString(2, fingerprint)
         sealedLookup.setLong(3, size)
         sealedLookup.setString(4, scope)
+        sealedLookup.setString(5, epoch)
         return sealedLookup.executeQuery().use { it.next() }
     }
 
-    fun recordSealedFileProof(path: String, fingerprint: String, size: Long, scope: String) {
+    fun recordSealedFileProof(path: String, fingerprint: String, size: Long, scope: String, epoch: String) {
         sealedInsert.setString(1, path)
         sealedInsert.setString(2, fingerprint)
         sealedInsert.setLong(3, size)
         sealedInsert.setString(4, scope)
+        sealedInsert.setString(5, epoch)
         sealedInsert.executeUpdate()
         if (++pending >= 256) flush()
     }
@@ -741,7 +749,10 @@ internal class EnumerationCheckpoint(
 
     private fun applyFileRepairs(paths: List<String>) {
         transactListing {
-            for (path in paths) deleteListing(path, "traversal_sealed_files")
+            for (path in paths) {
+                deleteListing(path, "traversal_sealed_files")
+                deleteListing(path, "traversal_sealed_proofs")
+            }
             val rewound = mutableSetOf<String>()
             connection.prepareStatement("DELETE FROM $workingTable WHERE sort_key=?").use {
                 for (path in paths) {
