@@ -55,6 +55,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_streaming_listings (path TEXT PRIMARY KEY)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_output (
                     sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
@@ -188,7 +189,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         resetTraversal()
         // Invalidate the old epoch before deleting its rows. A budget stop
         // leaves only disposable rows, and the next cycle resumes clearing them.
-        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", "traversal_portable_prefixes", workingTable)) {
+        for (table in traversalTables()) {
             clearRowsInBatches(table, check)
         }
         connection.prepareStatement("INSERT INTO traversal_epoch(id, base, started) VALUES (1, ?, ?)").use {
@@ -280,19 +281,26 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
-    data class PortablePrefix(val entries: Long, val digest: ByteArray)
+    data class ListingPrefix(val entries: Long, val digest: ByteArray)
 
-    fun portablePrefix(path: String): PortablePrefix? =
-        connection.prepareStatement("SELECT entries, digest FROM traversal_portable_prefixes WHERE path=?").use {
+    private fun prefixTable(native: Boolean) = if (native) "traversal_native_stream_prefixes" else "traversal_portable_prefixes"
+
+    private fun traversalTables() = listOf(
+        "traversal_directories", "traversal_native_positions", "traversal_streaming_listings",
+        prefixTable(false), prefixTable(true), workingTable,
+    )
+
+    fun listingPrefix(path: String, native: Boolean): ListingPrefix? =
+        connection.prepareStatement("SELECT entries, digest FROM ${prefixTable(native)} WHERE path=?").use {
             it.setString(1, path)
             it.executeQuery().use { rows ->
-                if (rows.next()) PortablePrefix(rows.getLong(1), rows.getBytes(2)) else null
+                if (rows.next()) ListingPrefix(rows.getLong(1), rows.getBytes(2)) else null
             }
         }
 
-    fun savePortablePrefix(path: String, entries: Long, digest: ByteArray) {
+    fun saveListingPrefix(path: String, native: Boolean, entries: Long, digest: ByteArray) {
         connection.prepareStatement("""
-            INSERT INTO traversal_portable_prefixes(path, entries, digest) VALUES (?, ?, ?)
+            INSERT INTO ${prefixTable(native)}(path, entries, digest) VALUES (?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET entries=excluded.entries, digest=excluded.digest
         """.trimIndent()).use {
             it.setString(1, path)
@@ -473,7 +481,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private fun repairSubtree(path: String, check: () -> Unit) {
-        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", "traversal_portable_prefixes", workingTable)) {
+        for (table in traversalTables()) {
             val staged = table == workingTable
             val column = if (staged) "sort_key" else "path"
             connection.prepareStatement("""
@@ -504,7 +512,8 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 rewind.setString(1, ancestor)
                 rewind.executeUpdate()
                 deleteListing(ancestor, "traversal_native_positions")
-                deleteListing(ancestor, "traversal_portable_prefixes")
+                deleteListing(ancestor, prefixTable(false))
+                deleteListing(ancestor, prefixTable(true))
                 if (ancestor.isEmpty()) break
                 ancestor = ancestor.substringBeforeLast('/', "")
             } while (true)
