@@ -1426,6 +1426,7 @@ private fun collectObservation(
         (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
         (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
         (nilfsSnapshot?.let { "/nilfs2-$it" } ?: "") +
+        (if (mountScope != null && pageBackend != null) "/scoped-directory-fd-v1" else "") +
         when (pageBackend) {
             DirectoryPageBackend.DARWIN_APFS -> "/darwin-pages"
             DirectoryPageBackend.DARWIN_NTFS_READ_ONLY -> "/darwin-ntfs-read-only"
@@ -1525,7 +1526,7 @@ private fun collectObservation(
     }
     try {
         if (useNative || enumeration != null) {
-            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, pageBackend)
+            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, pageBackend, mountScope)
         } else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
@@ -1879,6 +1880,7 @@ private fun walkListed(
     native: Boolean,
     resumed: Boolean,
     pageBackend: DirectoryPageBackend?,
+    mountScope: String?,
 ) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -1903,7 +1905,7 @@ private fun walkListed(
             work.entry(directory = false, charge = false)
             return
         }
-        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, pageBackend)
+        walkListed(root, child, visitor, work, enumeration, directories, native, resumed, pageBackend, mountScope)
     }
     fun checkDirectory() {
         try {
@@ -1964,6 +1966,7 @@ private fun walkListed(
         }
     }
     fun walkNativePages(state: EnumerationCheckpoint, backend: DirectoryPageBackend): Boolean {
+        val mountId = mountScope?.substringAfterLast('/')?.toLong()
         var cursor = state.nativePosition(relative)
         var partial = state.nativePageProgress(relative)
         while (true) {
@@ -1984,6 +1987,9 @@ private fun walkListed(
                 return false
             }
             val pages = reader.use {
+                if (mountId != null && !it.matchesLinuxDirectory(mountId, identity)) {
+                    throw DirectoryEvidenceChanged(relative, "Opened directory no longer matches the enrolled mount")
+                }
                 val previousPage = cursor
                 if (previousPage != null && it.read(previousPage.start)?.first != previousPage) {
                     throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
@@ -1992,7 +1998,7 @@ private fun walkListed(
                 // ahead only while there is time left to process the pages.
                 val prefetchStarted = System.nanoTime()
                 val prefetchNanos = work.remainingScanNanos() / 8
-                buildList {
+                val prefetched = buildList {
                     var next = cursor?.next ?: 0L
                     for (index in 0 until 8) {
                         if (index > 0 && System.nanoTime() - prefetchStarted >= prefetchNanos) break
@@ -2003,6 +2009,10 @@ private fun walkListed(
                         next = page.first.next
                     }
                 }
+                if (mountId != null && !it.matchesLinuxDirectory(mountId, identity)) {
+                    throw DirectoryEvidenceChanged(relative, "Opened directory changed during page reads")
+                }
+                prefetched
             }
             if (pages.isEmpty()) {
                 if (partial != null) throw NativeCursorUnavailable("Partial native directory page is missing")

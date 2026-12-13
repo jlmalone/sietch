@@ -306,6 +306,11 @@ internal class NativeDirectoryPages private constructor(
             .also { check(it > 0) { "Unable to determine the Linux directory page size" } }
     }
 
+    fun matchesLinuxDirectory(mountId: Long, fingerprint: String): Boolean {
+        val metadata = linuxScopedMetadata(descriptor, "", 0x1000, directory = true) ?: return false
+        return metadata.mountId == mountId && metadata.fingerprint == fingerprint
+    }
+
     fun btrfsSnapshotIdentity(): BtrfsSnapshotRecord? {
         if (!backend.isBtrfs) return null
         val ioctl = try {
