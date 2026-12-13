@@ -113,21 +113,35 @@ private class ObservationCheckpoint(private val path: Path) {
 
     fun find(path: String): ObservedFile? = files[path]
 
-    fun partial(relativePath: String, fingerprint: String, size: Long): PartialFileHash? {
-        if (!Files.isRegularFile(partialPath, NOFOLLOW_LINKS) || Files.size(partialPath) > 262_144) return null
-        return runCatching { Json.decodeFromString<PartialFileHash>(Files.readString(partialPath)) }
-            .getOrNull()?.takeIf {
-                it.format == PARTIAL_FORMAT && it.relativePath == relativePath &&
-                    it.fingerprint == fingerprint && it.size == size && it.offset in 1 until size &&
-                    it.digestState.size in 16..256 &&
-                    // The versioned provider encodes the consumed byte count at offset 8.
-                    ByteBuffer.wrap(it.digestState).getLong(8) == it.offset
+    private val partials by lazy {
+        val loaded = linkedMapOf<String, PartialFileHash>()
+        if (Files.isRegularFile(partialPath, NOFOLLOW_LINKS) && Files.size(partialPath) <= MAX_PARTIAL_BYTES) {
+            val text = runCatching { Files.readString(partialPath) }.getOrNull() ?: return@lazy loaded
+            val saved = runCatching { Json.decodeFromString<List<PartialFileHash>>(text) }.getOrElse {
+                listOfNotNull(runCatching { Json.decodeFromString<PartialFileHash>(text) }.getOrNull())
             }
+            for (entry in saved.takeLast(MAX_PARTIAL_FILES)) loaded[entry.relativePath] = entry
+        }
+        loaded
+    }
+
+    fun partial(relativePath: String, fingerprint: String, size: Long): PartialFileHash? {
+        return partials[relativePath]?.takeIf {
+            it.format == PARTIAL_FORMAT &&
+                it.fingerprint == fingerprint && it.size == size && it.offset in 1 until size &&
+                it.digestState.size in 16..256 &&
+                // The versioned provider encodes the consumed byte count at offset 8.
+                ByteBuffer.wrap(it.digestState).getLong(8) == it.offset
+        }
     }
 
     fun savePartial(relativePath: String, fingerprint: String, size: Long, offset: Long, digest: SHA256Digest) {
         val partial = PartialFileHash(PARTIAL_FORMAT, relativePath, fingerprint, size, offset, digest.encodedState)
-        replaceObservation(partialPath, Json.encodeToString(PartialFileHash.serializer(), partial))
+        partials.remove(relativePath)
+        if (partials.size >= MAX_PARTIAL_FILES) partials.remove(partials.keys.first())
+        partials[relativePath] = partial
+        val contents = Json.encodeToString(ListSerializer(PartialFileHash.serializer()), partials.values.toList())
+        if (contents.encodeToByteArray().size <= MAX_PARTIAL_BYTES) replaceObservation(partialPath, contents)
     }
 
     fun discardPartial() { Files.deleteIfExists(partialPath) }
@@ -150,6 +164,8 @@ private class ObservationCheckpoint(private val path: Path) {
     private companion object {
         const val MAX_BYTES = 8 * 1024 * 1024
         const val MAX_ENTRIES = 20_000
+        const val MAX_PARTIAL_BYTES = 262_144
+        const val MAX_PARTIAL_FILES = 16
         const val PARTIAL_FORMAT = "sha256-bcprov-1.87"
     }
 }
