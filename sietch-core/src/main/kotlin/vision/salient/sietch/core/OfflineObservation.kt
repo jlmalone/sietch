@@ -614,6 +614,12 @@ private data class DirectoryValidationProgress(
     val epoch: String, val snapshot: String, val lastPath: String?, val pageSize: Int = DIRECTORY_VALIDATION_PAGE_SIZE,
 )
 
+@Serializable
+private data class OmissionValidationProgress(
+    val stagedIdentity: String, val baseIdentity: String, val epoch: String, val mountScope: String,
+    val path: String, val inclusive: Boolean,
+)
+
 private const val DIRECTORY_VALIDATION_PAGE_SIZE = 512
 
 @Serializable
@@ -625,6 +631,7 @@ private class PublicationFiles(state: Path) {
     val fileIndex: Path = state.resolve("pending-file-evidence.bin")
     val progress: Path = state.resolve("pending-file-validation.json")
     val directoryProgress: Path = state.resolve("pending-directory-validation.json")
+    val omissionProgress: Path = state.resolve("pending-omission-validation.json")
     val commit: Path = state.resolve("pending-publication-commit.json")
     val assembly: Path = state.resolve("pending-catalog-assembly.json")
     val assemblyCursor: Path = state.resolve("pending-catalog-cursor.json")
@@ -633,6 +640,7 @@ private class PublicationFiles(state: Path) {
         Files.deleteIfExists(marker)
         Files.deleteIfExists(progress)
         Files.deleteIfExists(directoryProgress)
+        Files.deleteIfExists(omissionProgress)
         Files.deleteIfExists(assembly)
         Files.deleteIfExists(assemblyCursor)
         Files.deleteIfExists(fileIndex)
@@ -644,6 +652,7 @@ private class PublicationFiles(state: Path) {
         Files.deleteIfExists(assemblyCursor)
         Files.deleteIfExists(progress)
         Files.deleteIfExists(directoryProgress)
+        Files.deleteIfExists(omissionProgress)
         Files.deleteIfExists(fileIndex)
         Files.deleteIfExists(observation)
         Files.deleteIfExists(commit)
@@ -904,15 +913,48 @@ private fun publicationPath(root: Path, relative: String): Path {
 }
 
 private fun requireKnownFilesAccountedFor(
-    root: Path, pending: PendingPublication, checkpoint: EnumerationCheckpoint, work: ObservationWork,
+    root: Path, pending: PendingPublication, checkpoint: EnumerationCheckpoint, work: ObservationWork, progress: Path,
 ) {
     val mountScope = pending.evidence.mountScope
+    val epoch = pending.evidence.directoryEpoch
+    val baseIdentity = pending.baseIdentity
+    val resumable = mountScope != null && epoch != null && baseIdentity != null && linuxDescriptorHashingAvailable()
+    val saved = if (resumable && Files.isRegularFile(progress, NOFOLLOW_LINKS) && Files.size(progress) <= 32_768) {
+        readValidationProgress(progress, OmissionValidationProgress.serializer(), work)?.takeIf {
+            it.stagedIdentity == pending.stagedIdentity && it.baseIdentity == baseIdentity &&
+                it.epoch == epoch && it.mountScope == mountScope && it.path.isNotEmpty()
+        }
+    } else null
+    var cursor = saved
+    // Saved absences are backed by held parents that final validation checks again.
+    var liveOnly = false
     // Reuse only evidence that the final directory pass will verify again.
     val verifiedRules = LinkedHashMap<Path, SietchIgnore?>()
     fun attributes(path: Path): BasicFileAttributes? = try {
         Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     } catch (_: NoSuchFileException) {
         null
+    }
+    fun confirmAbsent(path: Path, parentRelative: String) {
+        if (!resumable) return
+        val parent = requireNotNull(path.parent)
+        val expected = checkpoint.completeDirectoryEvidence(parentRelative)
+            ?: throw DirectoryEvidenceChanged(parentRelative)
+        val held = linuxScopedMetadata(parent, directory = true, reportPathErrors = true)
+            ?: throw DirectoryEvidenceChanged(parentRelative)
+        if (held.fingerprint != expected.fingerprint || held.device.toString() != pending.evidence.device ||
+            held.mountId.toString() != mountScope?.substringAfterLast('/')
+        ) throw DirectoryEvidenceChanged(parentRelative)
+        try {
+            withLinuxCatalogDirectory(parent, held) { opened ->
+                if (!Files.readAttributes(opened, BasicFileAttributes::class.java).isDirectory) {
+                    throw DirectoryEvidenceChanged(parentRelative)
+                }
+                if (attributes(opened.resolve(path.fileName)) != null) throw DirectoryEvidenceChanged(parentRelative)
+            }
+        } catch (failure: LinuxCatalogFileChanged) {
+            throw DirectoryEvidenceChanged(parentRelative).apply { initCause(failure) }
+        }
     }
     fun rejectOmission(directory: String, reason: String): Nothing {
         checkpoint.completeDirectoryEvidence(directory)?.let { evidence ->
@@ -921,7 +963,7 @@ private fun requireKnownFilesAccountedFor(
         }
         throw DirectoryEvidenceChanged(directory, reason)
     }
-    checkpoint.visitOmittedPublishedPaths(pending.baseIdentity, work::check) { relative ->
+    fun visitOmission(relative: String): String? {
         work.check()
         val path = publicationPath(root, relative)
         if (path == root) throw IOException("Invalid omitted file path")
@@ -934,9 +976,12 @@ private fun requireKnownFilesAccountedFor(
             val localRules = if (verifiedRules.containsKey(directory)) {
                 verifiedRules[directory]
             } else {
-                if (attributes(directory)?.isDirectory != true) {
+                val directoryAttributes = attributes(directory)
+                if (directoryAttributes?.isDirectory != true) {
                     if (lastVerifiedDirectory != null) {
-                        return@visitOmittedPublishedPaths relativeDirectory
+                        if (directoryAttributes != null) liveOnly = true
+                        else confirmAbsent(directory, lastVerifiedDirectory)
+                        return relativeDirectory
                     }
                     throw TraversalChanged("Enrolled root is unavailable during omission verification")
                 }
@@ -972,20 +1017,46 @@ private fun requireKnownFilesAccountedFor(
             lastVerifiedDirectory = relativeDirectory
             localRules?.let(rules::push)
             if (directory == parent) {
-                if (!rules.isIgnored(root.relativize(path)) && attributes(path)?.isRegularFile == true) {
-                    rejectOmission(relativeDirectory, "Listing omitted a previously cataloged file that still exists")
+                if (!rules.isIgnored(root.relativize(path))) {
+                    val actual = attributes(path)
+                    if (actual != null && !matchesScopedMount(path, mountScope)) {
+                        throw TraversalChanged("Nested mount prevents verification of an omitted file")
+                    }
+                    if (actual?.isRegularFile == true) {
+                        rejectOmission(relativeDirectory, "Listing omitted a previously cataloged file that still exists")
+                    }
+                    // A present entry can be overmounted without changing its parent.
+                    if (actual != null) liveOnly = true
+                    else confirmAbsent(path, relativeDirectory)
                 }
                 break
             }
             val next = directory.resolve(directory.relativize(parent).getName(0))
             if (rules.isIgnored(root.relativize(next), isDirectory = true)) {
-                return@visitOmittedPublishedPaths root.relativize(next).toString()
+                return root.relativize(next).toString()
             }
             directory = next
             work.check()
         }
-        null
+        return null
     }
+    fun persist() {
+        val confirmed = cursor ?: return
+        if (confirmed != saved) replaceObservation(progress, Json.encodeToString(OmissionValidationProgress.serializer(), confirmed))
+    }
+    try {
+        checkpoint.visitOmittedPublishedPaths(baseIdentity, saved?.path, saved?.inclusive == true, work::check,
+            onProgress = { path, inclusive ->
+                if (resumable && !liveOnly && mountScope != null && epoch != null && baseIdentity != null) {
+                    cursor = OmissionValidationProgress(pending.stagedIdentity, baseIdentity, epoch, mountScope, path, inclusive)
+                }
+            }, visit = ::visitOmission,
+        )
+    } catch (failure: ObservationBudgetReached) {
+        try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
+        throw failure
+    }
+    persist()
 }
 
 private fun <T> readValidationProgress(path: Path, serializer: KSerializer<T>, work: ObservationWork): T? =
@@ -1356,7 +1427,7 @@ private fun <T : Any> resumePublication(
                 if (enumeration.hasPublishedRows(baseIdentity)) {
                     val allPriorPathsPresent = pending.evidence.countsNewExtPaths &&
                         summary.fileCount.toLong() - enumeration.stagedNewFileCount() == base?.fileCount?.toLong()
-                    if (!allPriorPathsPresent) requireKnownFilesAccountedFor(root, pending, enumeration, work)
+                    if (!allPriorPathsPresent) requireKnownFilesAccountedFor(root, pending, enumeration, work, files.omissionProgress)
                 }
             }
             validationPhase = "file metadata validation"

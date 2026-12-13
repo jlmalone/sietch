@@ -540,11 +540,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
 
-    fun visitOmittedPublishedPaths(identity: String?, check: () -> Unit, visit: (String) -> String?) {
+    fun visitOmittedPublishedPaths(
+        identity: String?, after: String?, includeAfter: Boolean, check: () -> Unit,
+        onProgress: (String, Boolean) -> Unit, visit: (String) -> String?,
+    ) {
         if (!hasPublishedRows(identity)) return
         val published = outputTable(requireNotNull(publishedSlot).first)
-        var lowerBound: ByteArray? = null
-        var inclusive = false
+        var lowerBound = after?.toByteArray(Charsets.UTF_16BE)
+        var inclusive = includeAfter
         while (true) {
             check()
             val filter = when {
@@ -573,15 +576,19 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             var excludedDirectory: String? = null
             for ((key, omitted) in page) {
                 if (omitted) {
-                    excludedDirectory = visit(key.toString(Charsets.UTF_16BE))
+                    val path = key.toString(Charsets.UTF_16BE)
+                    excludedDirectory = visit(path)
                     if (excludedDirectory != null) break
+                    onProgress(path, false)
                 }
             }
             // The BLOB keys are UTF-16BE. '0' is the immediate successor
             // of '/' and must remain eligible as the next inclusive bound.
             // Otherwise the final row carries the page boundary even when no path was omitted.
-            lowerBound = excludedDirectory?.let { "${it}0".toByteArray(Charsets.UTF_16BE) } ?: page.last().first
+            val nextBound = excludedDirectory?.let { "${it}0".toByteArray(Charsets.UTF_16BE) } ?: page.last().first
+            lowerBound = nextBound
             inclusive = excludedDirectory != null
+            onProgress(nextBound.toString(Charsets.UTF_16BE), inclusive)
         }
     }
 
