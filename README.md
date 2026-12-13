@@ -113,11 +113,12 @@ uses the portable reader on the next scan. Writable volumes still require
 the final directory evidence pass in one cycle.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
 
-Linux exFAT and XFS roots can use native listing checkpoints when the kernel provides
+Linux exFAT, F2FS and XFS roots can use native listing checkpoints when the kernel provides
 a unique mount ID. Sietch binds pending work and reusable hashes to that mount
 and boot. After a remount, it starts a new traversal and rehashes files before
 reusing their results.
 [Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
+[Linux F2FS directory iterator](https://github.com/torvalds/linux/blob/master/fs/f2fs/dir.c)
 
 Linux tmpfs roots on x86-64 or arm64 use the same mount and boot
 binding. A saved directory position is reusable when the cursor

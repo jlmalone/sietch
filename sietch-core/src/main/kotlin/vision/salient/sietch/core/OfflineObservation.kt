@@ -1225,7 +1225,7 @@ private fun collectObservation(
     if (work.requireVerityFiles && (os != "Linux" || filesystem !in setOf("ext4", "f2fs", "btrfs"))) {
         throw IOException("Sealed file validation requires a supported Linux fs-verity filesystem")
     }
-    val requiresMountScope = work.requireVerityFiles || os == "Linux" && filesystem in setOf("exfat", "tmpfs", "xfs") ||
+    val requiresMountScope = work.requireVerityFiles || os == "Linux" && filesystem in setOf("exfat", "f2fs", "tmpfs", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
     val detectedScope = if (requiresMountScope || os == "Linux" && filesystem in setOf("btrfs", "zfs")) {
         linuxMountScope(root)
