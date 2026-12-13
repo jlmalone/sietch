@@ -134,6 +134,15 @@ internal data class DarwinSnapshotMount(val mountPoint: Path, val source: String
 private const val DARWIN_STATFS_SIZE = 2168L
 
 internal fun darwinSnapshotMount(path: Path): DarwinSnapshotMount? {
+    return darwinReadOnlyMount(path, "apfs", requiredFlags = 0x40000001)
+}
+
+internal fun darwinReadOnlyNtfsIdentity(path: Path): String? =
+    darwinReadOnlyMount(path, "ntfs", requiredFlags = 1)?.let {
+        "${it.filesystemId}/${it.source}/${it.mountPoint}"
+    }
+
+private fun darwinReadOnlyMount(path: Path, filesystem: String, requiredFlags: Int): DarwinSnapshotMount? {
     val statfs = try {
         val library = NativeLibrary.getInstance("System")
         when (System.getProperty("os.arch")) {
@@ -147,10 +156,9 @@ internal fun darwinSnapshotMount(path: Path): DarwinSnapshotMount? {
     // Darwin's 64-bit statfs ABI: f_flags, f_fstypename, f_mntonname, f_mntfromname.
     return Memory(DARWIN_STATFS_SIZE).use { stat ->
         stat.clear()
-        val requiredFlags = 0x40000001 // MNT_SNAPSHOT | MNT_RDONLY.
         if (statfs.invokeInt(arrayOf(path.toString(), stat)) != 0 ||
             stat.getInt(64) and requiredFlags != requiredFlags ||
-            stat.getString(72) != "apfs"
+            stat.getString(72) != filesystem
         ) return null
         val mountPoint = Path.of(stat.getString(88))
         val source = stat.getString(1112)

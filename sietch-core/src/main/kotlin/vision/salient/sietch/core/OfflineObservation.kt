@@ -278,6 +278,7 @@ private data class PublicationEvidence(
     val mountScope: String? = null,
     val zfsSnapshot: String? = null,
     val requiresReadOnlyMount: Boolean = false,
+    val darwinNtfsMountIdentity: String? = null,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
 
@@ -304,6 +305,9 @@ private data class PublicationEvidence(
         }
         if (requiresReadOnlyMount && !Files.getFileStore(root).isReadOnly) {
             throw TraversalChanged("Enrolled filesystem is no longer mounted read-only")
+        }
+        if (darwinNtfsMountIdentity != null && darwinReadOnlyNtfsIdentity(root) != darwinNtfsMountIdentity) {
+            throw TraversalChanged("The read-only NTFS mount identity changed during the scan")
         }
         return root
     }
@@ -1132,6 +1136,7 @@ private fun collectObservation(
     val filesystem = store?.type().orEmpty()
     val readOnlyLinuxPaging = os == "Linux" && filesystem in setOf("ext2", "vfat", "msdos", "ntfs3")
     val readOnlyDarwinPaging = os.startsWith("Mac") && filesystem == "ntfs"
+    val darwinNtfsMount = if (readOnlyDarwinPaging && store?.isReadOnly == true) darwinReadOnlyNtfsIdentity(root) else null
     val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
     val detectedScope = if (requiresMountScope || os == "Linux" && filesystem in setOf("btrfs", "zfs")) {
@@ -1142,12 +1147,14 @@ private fun collectObservation(
         mountedBtrfsSnapshot(root, detectedScope, work)
     } else null
     val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null || btrfsSnapshot != null }
-    val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
+    val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "") +
+        (darwinNtfsMount?.let { "/darwin-ntfs/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity, work::check)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
         (requiresMountScope && mountScope == null) ||
-        ((readOnlyLinuxPaging || readOnlyDarwinPaging) && store?.isReadOnly != true) ||
+        (readOnlyLinuxPaging && store?.isReadOnly != true) ||
+        (readOnlyDarwinPaging && darwinNtfsMount == null) ||
         (filesystem == "zfs" && zfsSnapshot == null)
     ) null else {
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
@@ -1281,6 +1288,7 @@ private fun collectObservation(
         mountScope = mountScope,
         zfsSnapshot = zfsSnapshot,
         requiresReadOnlyMount = (readOnlyLinuxPaging || readOnlyDarwinPaging) && pageBackend != null,
+        darwinNtfsMountIdentity = darwinNtfsMount.takeIf { pageBackend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY },
     )
 
     work.check()
@@ -1593,8 +1601,11 @@ private fun walkListed(
         while (true) {
             work.check()
             checkDirectory()
-            if (backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && !Files.getFileStore(path).isReadOnly) {
-                throw NativeCursorUnavailable("NTFS directory is no longer mounted read-only")
+            if (backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY) {
+                val directoryMount = darwinReadOnlyNtfsIdentity(path)
+                if (directoryMount == null || directoryMount != darwinReadOnlyNtfsIdentity(root)) {
+                    throw NativeCursorUnavailable("NTFS directory is outside the enrolled read-only mount")
+                }
             }
             val reader = NativeDirectoryPages.open(path, backend)
             if (reader == null) {
