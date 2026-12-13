@@ -917,6 +917,13 @@ private fun requireKnownFilesAccountedFor(
     } catch (_: NoSuchFileException) {
         null
     }
+    fun rejectOmission(directory: String, reason: String): Nothing {
+        checkpoint.completeDirectoryEvidence(directory)?.let { evidence ->
+            checkpoint.rejectDirectoryCursor(directory, evidence.fingerprint)
+            checkpoint.rememberStreamingListing(directory)
+        }
+        throw DirectoryEvidenceChanged(directory, reason)
+    }
     checkpoint.visitOmittedPublishedPaths(pending.baseIdentity, work::check) { relative ->
         work.check()
         val path = publicationPath(root, relative)
@@ -937,7 +944,7 @@ private fun requireKnownFilesAccountedFor(
                     throw TraversalChanged("Enrolled root is unavailable during omission verification")
                 }
                 val expected = checkpoint.completeDirectoryEvidence(relativeDirectory)
-                    ?: throw DirectoryEvidenceChanged(
+                    ?: rejectOmission(
                         lastVerifiedDirectory ?: "", "Listing omitted an existing directory needed to verify prior files",
                     )
                 val metadata = changeIndicators(directory)
@@ -965,7 +972,7 @@ private fun requireKnownFilesAccountedFor(
             localRules?.let(rules::push)
             if (directory == parent) {
                 if (!rules.isIgnored(root.relativize(path)) && attributes(path)?.isRegularFile == true) {
-                    throw DirectoryEvidenceChanged(relativeDirectory, "Listing omitted a previously cataloged file that still exists")
+                    rejectOmission(relativeDirectory, "Listing omitted a previously cataloged file that still exists")
                 }
                 break
             }
