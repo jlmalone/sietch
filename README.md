@@ -114,9 +114,11 @@ and boot. After a remount, it starts a new traversal and rehashes files before
 reusing their results.
 [Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
 
-Read-only Linux FAT and NTFS3 mounts with unique mount IDs can also resume
+Read-only Linux ext2, FAT and NTFS3 mounts with unique mount IDs can also resume
 native directory paging. Writable mounts of those filesystems use portable
-enumeration.
+enumeration. These cursors resume the listing. Final live validation still
+has to complete in one cycle.
+[Linux ext2 directory iteration](https://github.com/torvalds/linux/blob/master/fs/ext2/dir.c)
 
 Resuming Btrfs snapshot validation requires a unique mount ID and boot
 identity. A remount or reboot requires fresh validation of the snapshot.
