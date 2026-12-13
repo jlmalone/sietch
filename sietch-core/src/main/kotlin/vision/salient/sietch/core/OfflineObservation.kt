@@ -9,9 +9,11 @@ import kotlinx.serialization.json.encodeToStream
 import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
 import java.io.FilterOutputStream
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileVisitResult
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -249,6 +251,8 @@ private fun collectObservation(
     val rootAttributes = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     require(rootAttributes.isDirectory && rootAttributes.fileKey() != null)
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
+    val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
+    val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles = previous?.files.orEmpty().associateBy(ObservedFile::relativePath)
     val files = mutableListOf<ObservedFile>()
     val rules = SietchIgnoreChain.create()
@@ -317,11 +321,13 @@ private fun collectObservation(
         }
     }
     try {
-        if (nativeWalk) walkNative(root, root, visitor, work, enumeration) else Files.walkFileTree(root, visitor)
+        if (useNative || enumeration != null) walkListed(root, root, visitor, work, enumeration, useNative)
+        else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
-        if (nativeWalk || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
+        if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
         // macOS NTFS can reject Java's directory stream while native find can enumerate it.
+        enumeration?.rememberNative(rootIdentity)
         return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration, nativeWalk = true)
     }
 
@@ -348,9 +354,12 @@ private fun collectObservation(
     )
 }
 
-private fun walkNative(
+private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
+
+private fun walkListed(
     root: Path, path: Path, visitor: SimpleFileVisitor<Path>, work: ObservationWork,
     enumeration: EnumerationCheckpoint?,
+    native: Boolean,
 ) {
     work.check()
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -358,24 +367,67 @@ private fun walkNative(
         visitor.visitFile(path, attrs)
         return
     }
-    val identity = changeIndicators(path).first
     if (visitor.preVisitDirectory(path, attrs) == FileVisitResult.SKIP_SUBTREE) return
+    val identity = changeIndicators(path).first
     val relative = root.relativize(path).toString()
-    val cached = enumeration?.nativeListing(relative, identity)
-    val listing = cached ?: readNativeListing(path, work)
-    if (changeIndicators(path).first != identity) throw IOException("Directory changed during native enumeration")
-    val names = listing.decodeToString(throwOnInvalidSequence = true)
-    val children = if (names.isEmpty()) emptyList() else {
-        if (!names.endsWith('\u0000')) throw IOException("Incomplete native directory listing")
-        names.dropLast(1).split('\u0000').map { name ->
-            val child = Path.of(name)
-            if (child.parent != path) throw IOException("Native directory entry escaped its parent")
-            child
+    fun walkChild(child: Path) = walkListed(root, child, visitor, work, enumeration, native)
+    fun checkDirectory() {
+        if (changeIndicators(path).first != identity) throw IOException("Directory changed during enumeration")
+    }
+    val cached = enumeration?.listing(relative, identity)
+    if (cached != null || native) {
+        val listing = cached ?: readNativeListing(path, work)
+        checkDirectory()
+        val children = listedChildren(path, listing)
+        if (cached == null) enumeration?.recordListing(relative, identity, listing)
+        children.forEach(::walkChild)
+    } else {
+        // Spill to ordinary streaming traversal when the one-directory cache
+        // ceiling is reached, retaining no partial listing for reuse.
+        var buffered: ByteArrayOutputStream? = ByteArrayOutputStream()
+        try {
+            Files.newDirectoryStream(path).use { stream ->
+                for (child in stream) {
+                    work.check()
+                    val listing = buffered
+                    if (listing != null) {
+                        val name = child.toString()
+                        if (Path.of(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+                        val bytes = name.toByteArray(Charsets.UTF_8)
+                        if (listing.size() + bytes.size + 1 <= MAX_DIRECTORY_LISTING_BYTES) {
+                            listing.write(bytes)
+                            listing.write(0)
+                            continue
+                        }
+                        buffered = null
+                        listedChildren(path, listing.toByteArray()).forEach(::walkChild)
+                    }
+                    walkChild(child)
+                }
+            }
+        } catch (failure: DirectoryIteratorException) {
+            throw failure.cause ?: failure
+        }
+        checkDirectory()
+        buffered?.toByteArray()?.let { listing ->
+            enumeration?.recordListing(relative, identity, listing)
+            listedChildren(path, listing).forEach(::walkChild)
         }
     }
-    if (cached == null) enumeration?.recordNativeListing(relative, identity, listing)
-    for (child in children) walkNative(root, child, visitor, work, enumeration)
     visitor.postVisitDirectory(path, null)
+}
+
+private fun listedChildren(parent: Path, listing: ByteArray): List<Path> {
+    val names = listing.decodeToString(throwOnInvalidSequence = true)
+    if (names.isEmpty()) return emptyList()
+    if (!names.endsWith('\u0000')) throw IOException("Incomplete directory listing")
+    return names.dropLast(1).split('\u0000').map { name ->
+        val child = Path.of(name)
+        if (child.parent != parent || child.fileName.toString() in setOf(".", "..")) {
+            throw IOException("Directory entry escaped its parent")
+        }
+        child
+    }
 }
 
 private fun readNativeListing(path: Path, work: ObservationWork): ByteArray {
@@ -387,7 +439,7 @@ private fun readNativeListing(path: Path, work: ObservationWork): ByteArray {
     timer.schedule(object : TimerTask() {
         override fun run() { process.destroyForcibly() }
     }, listingMillis)
-    val limit = 8 * 1024 * 1024
+    val limit = MAX_DIRECTORY_LISTING_BYTES
     return try {
         val bytes = process.inputStream.use { it.readNBytes(limit + 1) }
         if (bytes.size > limit || !process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||

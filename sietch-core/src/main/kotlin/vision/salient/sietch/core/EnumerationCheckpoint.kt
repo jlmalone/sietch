@@ -32,6 +32,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     path TEXT PRIMARY KEY, identity TEXT NOT NULL, listing BLOB NOT NULL
                 )
             """.trimIndent())
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS native_backend (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -43,23 +44,23 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         "INSERT INTO visited_entries(path, identity) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET identity = excluded.identity"
     )
     private var pending = 0
-    private var nativeListingBytes: Long? = null
+    private var listingBytes: Long? = null
 
-    fun nativeListing(path: String, identity: String): ByteArray? =
+    fun listing(path: String, identity: String): ByteArray? =
         connection.prepareStatement("SELECT listing FROM native_listings WHERE path = ? AND identity = ?").use {
             it.setString(1, path)
             it.setString(2, identity)
             it.executeQuery().use { rows -> if (rows.next()) rows.getBytes(1) else null }
         }
 
-    fun recordNativeListing(path: String, identity: String, listing: ByteArray) {
-        val total = nativeListingBytes ?: connection.createStatement().use { statement ->
+    fun recordListing(path: String, identity: String, listing: ByteArray) {
+        val total = listingBytes ?: connection.createStatement().use { statement ->
             statement.executeQuery("SELECT coalesce(sum(length(listing)), 0) FROM native_listings").use {
                 it.next()
                 it.getLong(1)
             }
         }
-        nativeListingBytes = total
+        listingBytes = total
         val previous = connection.prepareStatement("SELECT length(listing) FROM native_listings WHERE path = ?").use {
             it.setString(1, path)
             it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else 0L }
@@ -75,8 +76,26 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.setBytes(3, listing)
             it.executeUpdate()
         }
-        nativeListingBytes = updatedTotal
+        listingBytes = updatedTotal
         if (++pending >= 32) flush()
+    }
+
+    fun prefersNative(rootIdentity: String): Boolean =
+        connection.prepareStatement("SELECT 1 FROM native_backend WHERE id = 1 AND identity = ?").use {
+            it.setString(1, rootIdentity)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+
+    fun rememberNative(rootIdentity: String) {
+        connection.prepareStatement("""
+            INSERT INTO native_backend(id, identity) VALUES (1, ?)
+            ON CONFLICT(id) DO UPDATE SET identity = excluded.identity
+        """.trimIndent()).use {
+            it.setString(1, rootIdentity)
+            it.executeUpdate()
+        }
+        pending++
+        flush()
     }
 
     fun observed(path: String): ObservedFile? =
@@ -122,10 +141,11 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("DELETE FROM visited_entries")
             it.executeUpdate("DELETE FROM observed_files")
             it.executeUpdate("DELETE FROM native_listings")
+            it.executeUpdate("DELETE FROM native_backend")
         }
         connection.commit()
         pending = 0
-        nativeListingBytes = 0
+        listingBytes = 0
     }
 
     override fun close() {
