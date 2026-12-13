@@ -14,7 +14,9 @@ import java.sql.DriverManager
 import java.util.UUID
 
 /** Private entry-budget progress. Every entry is still revisited and validated before publication. */
-internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
+internal class EnumerationCheckpoint(
+    path: Path, private val completedSpoolLimit: Long = ObservationLimits.DEFAULT_LISTING_SPOOL_BYTES,
+) : AutoCloseable {
     private val spoolDirectory = path.toAbsolutePath().parent
 
     init {
@@ -789,7 +791,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         val spool = completedSpools(path).firstOrNull { it.identity == identity }
         if (spool != null) {
             val file = listingSpoolPath(spool.fileName)
-            if (spool.bytes !in 1..LISTING_LIMIT || !Files.isRegularFile(file, NOFOLLOW_LINKS) ||
+            if (spool.bytes !in 1..completedSpoolLimit || !Files.isRegularFile(file, NOFOLLOW_LINKS) ||
                 Files.size(file) != spool.bytes || stagedIdentity(file) != spool.fileIdentity
             ) {
                 discardCompletedSpool(path)
@@ -870,9 +872,9 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     fun recordCompletedSpool(path: String, identity: String, size: Long, install: (Path) -> Unit): Boolean {
-        if (size !in 1..LISTING_LIMIT) return false
+        if (size !in 1..completedSpoolLimit) return false
         val existing = completedSpools()
-        if (existing.filterNot { it.path == path }.sumOf { it.bytes } > LISTING_LIMIT - size) return false
+        if (existing.filterNot { it.path == path }.sumOf { it.bytes } > completedSpoolLimit - size) return false
         if (existing.any { it.path == path }) discardCompletedSpool(path)
         val file = listingSpoolPath("completed-directory-listing-${UUID.randomUUID()}.spool")
         install(file)

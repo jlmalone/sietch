@@ -53,6 +53,7 @@ private data class Enrollment(
     val zfsDatasetGuid: String? = null,
     val requireVerityFiles: Boolean = false,
     val nilfsCheckpoint: String? = null,
+    val maxListingSpoolBytes: Long = ObservationLimits.DEFAULT_LISTING_SPOOL_BYTES,
 )
 
 class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local observation for an enrolled root") {
@@ -212,7 +213,7 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         apfsHead?.let { selectSnapshotSeriesHead(state, "apfs-series", it) }
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
-            ObservationLimits(maxSeconds, maxEntries, maxHashBytes, enrollment.requireVerityFiles),
+            ObservationLimits(maxSeconds, maxEntries, maxHashBytes, enrollment.requireVerityFiles, enrollment.maxListingSpoolBytes),
             { metrics ->
                 echo("Scan directories=${metrics.directories} entries=${metrics.entries} " +
                     "bytesHashed=${metrics.bytesHashed} elapsedMs=${metrics.elapsedMillis}", err = true)

@@ -83,9 +83,17 @@ private fun RootObservation.summary(fileCount: Int = files.size) =
 
 data class ObservationLimits(
     val seconds: Long, val entries: Long, val bytesHashed: Long, val requireVerityFiles: Boolean = false,
+    val maxListingSpoolBytes: Long = DEFAULT_LISTING_SPOOL_BYTES,
 ) {
     init {
         require(seconds in 1..3600 && entries > 0 && bytesHashed >= 0)
+        require(maxListingSpoolBytes in DEFAULT_LISTING_SPOOL_BYTES..512L * 1024 * 1024) {
+            "Directory listing spool allowance must be between 64 MiB and 512 MiB"
+        }
+    }
+
+    companion object {
+        const val DEFAULT_LISTING_SPOOL_BYTES = 64L * 1024 * 1024
     }
 }
 
@@ -215,7 +223,8 @@ private class ObservationWork(private val limits: ObservationLimits?, val state:
         return true
     }
 
-    fun listingSpoolRemaining(): Long = 64L * 1024 * 1024 - listingSpoolBytes
+    fun listingSpoolRemaining(): Long =
+        (limits?.maxListingSpoolBytes ?: ObservationLimits.DEFAULT_LISTING_SPOOL_BYTES) - listingSpoolBytes
 
     fun releaseListingSpool(bytes: Long) { listingSpoolBytes -= bytes }
 
@@ -1232,7 +1241,9 @@ private fun <T : Any> observeRootResult(
             val pendingFiles = PublicationFiles(state)
             val checkpointPath = state.resolve("verified-checkpoint.json")
             val checkpoint = ObservationCheckpoint(checkpointPath)
-            val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
+            val enumeration = limits?.let {
+                EnumerationCheckpoint(state.resolve("enumeration-progress.db"), it.maxListingSpoolBytes)
+            }
             enumeration.use checkpointUse@ {
                 try {
                     enumeration?.reapUnreferencedListingSpools(work::check)
