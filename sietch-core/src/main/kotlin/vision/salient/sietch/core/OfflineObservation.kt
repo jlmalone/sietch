@@ -800,6 +800,7 @@ private fun recoverPublicationCommit(
         }
         if (indexAvailable) checkpoint.finishScan(currentIdentity, pruneListings = false, mountScope = receipt.mountScope)
     }
+    savePublishedObservationFreshness(work.state, currentIdentity, receipt.summary, receipt.validatedAt)
     replaceObservation(work.state.resolve("scan-succeeded"), receipt.validatedAt)
     files.discard()
     return receipt.summary
@@ -970,7 +971,9 @@ private fun <T : Any> observeRootResult(
                     val publishedIdentity = stagedIdentity(current)
                     savePublicationBaseline(baselinePath, publishedIdentity, observation.summary)
                     enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal, mountScope = observation.mountScope)
-                    replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
+                    val validatedAt = Instant.now().toString()
+                    savePublishedObservationFreshness(state, publishedIdentity, observation.summary, validatedAt)
+                    replaceObservation(state.resolve("scan-succeeded"), validatedAt)
                     pendingFiles.discard()
                     runCatching { Files.deleteIfExists(checkpointPath) }
                     runCatching { checkpoint.discardPartial() }
@@ -1917,7 +1920,7 @@ private fun changeIndicators(path: Path, regularOnly: Boolean = false): ChangeIn
     return ChangeIndicators(listOf(device, attrs["ino"], ctime, mtime).joinToString(":"), attrs["size"] as Long, device)
 }
 
-private fun replaceObservation(target: Path, contents: String) {
+internal fun replaceObservation(target: Path, contents: String) {
     replaceObservationFile(target) { stage -> Files.writeString(stage, contents) }
 }
 
