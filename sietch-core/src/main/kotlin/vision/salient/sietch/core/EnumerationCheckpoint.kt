@@ -553,10 +553,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 else -> "WHERE old.sort_key>?"
             }
             val page = connection.prepareStatement("""
-                SELECT old.sort_key, NOT EXISTS (
-                    SELECT 1 FROM $workingTable staged WHERE staged.sort_key=old.sort_key
+                WITH prior_page AS MATERIALIZED (
+                    SELECT old.sort_key FROM $published old $filter ORDER BY old.sort_key LIMIT 512
                 )
-                FROM $published old $filter ORDER BY old.sort_key LIMIT 512
+                SELECT old.sort_key, 1 AS omitted FROM prior_page old
+                WHERE NOT EXISTS (SELECT 1 FROM $workingTable staged WHERE staged.sort_key=old.sort_key)
+                UNION ALL
+                SELECT max(sort_key), 0 FROM prior_page HAVING count(*)>0
+                ORDER BY sort_key, omitted DESC
             """.trimIndent()).use { statement ->
                 lowerBound?.let { statement.setBytes(1, it) }
                 statement.executeQuery().use { rows ->
@@ -575,6 +579,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
             // The BLOB keys are UTF-16BE. '0' is the immediate successor
             // of '/' and must remain eligible as the next inclusive bound.
+            // Otherwise the final row carries the page boundary even when no path was omitted.
             lowerBound = excludedDirectory?.let { "${it}0".toByteArray(Charsets.UTF_16BE) } ?: page.last().first
             inclusive = excludedDirectory != null
         }
