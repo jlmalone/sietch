@@ -283,6 +283,7 @@ private data class PublicationEvidence(
     val requiresReadOnlyMount: Boolean = false,
     val darwinNtfsMountIdentity: String? = null,
     val darwinFatMountIdentity: String? = null,
+    val fileBoundaryChecked: Boolean = false,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot ?: zfsSnapshot
     val hashCacheScope: String? get() = mountScope
@@ -975,6 +976,7 @@ private fun <T : Any> observeRootResult(
                             seed.baseIdentity != currentIdentity ||
                             seed.header.originId != originId || seed.header.rootId != rootId
                         ) throw TraversalChanged("Catalog assembly no longer matches the enrolled root or base revision")
+                        if (!seed.evidence.fileBoundaryChecked) throw TraversalChanged("Recollect catalog filesystem evidence")
                         seed.evidence.requireSnapshot(seed.evidence.checkedRoot(resolveRoot), work)
                         assembleCatalog(pendingFiles, seed, enumeration, work)
                     }
@@ -1085,6 +1087,7 @@ private fun <T : Any> resumePublication(
     val candidate = try {
         if (!Files.isRegularFile(files.marker, NOFOLLOW_LINKS)) throw IOException("Invalid pending publication marker")
         val pending = readPublicationFile(files.marker, PendingPublication.serializer(), work)
+        if (!pending.evidence.fileBoundaryChecked) throw TraversalChanged("Recollect catalog filesystem evidence")
         if (pending.baseRevision != base?.revision || pending.baseObservedAt != base?.observedAt ||
             pending.baseIdentity != baseIdentity
         ) throw IOException("Pending observation no longer matches its base")
@@ -1199,7 +1202,7 @@ private fun collectObservation(
     ) null else {
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
     }
-    val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
+    val base = "v4/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
         (snapshot?.let { "/apfs-$it" } ?: "") +
         (btrfsSnapshot?.let { "/btrfs-$it" } ?: "") +
         (zfsSnapshot?.let { "/zfs-$it" } ?: "") +
@@ -1332,6 +1335,7 @@ private fun collectObservation(
         requiresReadOnlyMount = (readOnlyLinuxPaging || readOnlyDarwinPaging) && pageBackend != null,
         darwinNtfsMountIdentity = darwinMount.takeIf { filesystem == "ntfs" },
         darwinFatMountIdentity = darwinMount.takeIf { filesystem == "msdos" },
+        fileBoundaryChecked = true,
     )
 
     work.check()
