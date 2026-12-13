@@ -145,7 +145,10 @@ fun observeRoot(
                     else Json.decodeFromString<RootObservation>(Files.readString(current))
                 require(previous == null || previous.originId == originId && previous.rootId == rootId)
                 val observation = collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint)
-                replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
+                if (observation != previous) {
+                    replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
+                }
+                replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
                 runCatching { Files.deleteIfExists(checkpointPath) }
                 observation
             } catch (failure: Exception) {
@@ -245,9 +248,13 @@ private fun collectObservation(
     ) throw IOException("Root identity changed during scan")
 
     work.check()
+    val orderedFiles = files.sortedBy(ObservedFile::relativePath)
+    // observedAt belongs to the immutable revision exchanged by CHOAM.
+    // A successful unchanged scan advances the separate local freshness marker.
+    if (previous != null && previous.files == orderedFiles) return previous
     return RootObservation(
         originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
-        files.sortedBy(ObservedFile::relativePath),
+        orderedFiles,
     )
 }
 
