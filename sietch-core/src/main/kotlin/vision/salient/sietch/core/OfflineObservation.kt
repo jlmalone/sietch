@@ -33,7 +33,6 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
-import java.nio.file.StandardOpenOption.DELETE_ON_CLOSE
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
@@ -1880,20 +1879,21 @@ private fun walkListed(
             enumeration?.rememberStreamingListing(relative)
             checkDirectory()
             visitListing(it, persisted = false)
-        }) { file, size ->
+        }) { spool ->
             checkDirectory()
-            if (size <= MAX_DIRECTORY_LISTING_BYTES) {
-                val listing = Channels.newInputStream(file).readNBytes(size.toInt())
-                if (listing.size.toLong() != size) throw IOException("Incomplete directory listing")
+            if (spool.size <= MAX_DIRECTORY_LISTING_BYTES) {
+                val listing = spool.rewind().readNBytes(spool.size.toInt())
+                if (listing.size.toLong() != spool.size) throw IOException("Incomplete directory listing")
                 if (listing.isNotEmpty() && listing.last() != 0.toByte()) throw IOException("Incomplete directory listing")
                 persisted = enumeration?.recordListing(relative, identity, listing) == true
                 if (!persisted) visitListing(listing.inputStream(), persisted = false)
             } else {
-                persisted = enumeration?.recordLargeListing(relative, identity, size, Channels.newInputStream(file), work::check) == true
+                val retained = enumeration?.recordCompletedSpool(relative, identity, spool.size, spool::retain) == true
+                persisted = retained ||
+                    enumeration?.recordLargeListing(relative, identity, spool.size, spool.rewind(), work::check) == true
                 if (!persisted) {
-                    file.position(0)
                     checkDirectory()
-                    visitListing(Channels.newInputStream(file), persisted = false)
+                    visitListing(spool.rewind(), persisted = false)
                 }
             }
         }
@@ -1998,10 +1998,10 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
         private set
     private var closed = false
 
-    fun append(bytes: ByteArray): Boolean {
-        if (!work.reserveListingSpool(bytes.size)) return false
-        size += bytes.size
-        output.write(bytes)
+    fun append(bytes: ByteArray, length: Int = bytes.size): Boolean {
+        if (!work.reserveListingSpool(length)) return false
+        size += length
+        output.write(bytes, 0, length)
         return true
     }
 
@@ -2013,6 +2013,10 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
 
     fun retain(destination: Path) {
         output.flush()
+        val end = ByteBuffer.allocate(1)
+        if (size == 0L || channel.read(end, size - 1) != 1 || end.get(0) != 0.toByte()) {
+            throw IOException("Incomplete directory listing spool")
+        }
         channel.force(true)
         Files.move(path, destination, ATOMIC_MOVE, REPLACE_EXISTING)
     }
@@ -2077,29 +2081,23 @@ private fun appendListingNameBytes(name: ByteArrayOutputStream, buffer: ByteArra
 
 private fun readNativeListing(
     path: Path, work: ObservationWork, captureTimedOut: () -> Unit,
-    stream: (InputStream) -> Unit, consume: (FileChannel, Long) -> Unit,
+    stream: (InputStream) -> Unit, consume: (ListingSpool) -> Unit,
 ) {
-    val spool = Files.createTempFile(work.state, "native-listing-", ".tmp")
-    var bytes = 0L
     var capturing = true
     try {
-        FileChannel.open(spool, READ, WRITE, DELETE_ON_CLOSE, NOFOLLOW_LINKS).use { file ->
-            val output = Channels.newOutputStream(file)
+        ListingSpool(work).use { spool ->
             val spooled = work.nativeListing {
                 withNativeListing(path, work) { input ->
                     val buffer = ByteArray(64 * 1024)
                     var length = input.read(buffer)
                     while (length >= 0) {
                         work.check()
-                        if (!work.reserveListingSpool(length)) {
+                        if (!spool.append(buffer, length)) {
                             capturing = false
-                            file.position(0)
                             val remainder = SequenceInputStream(buffer.inputStream(0, length), input)
-                            SequenceInputStream(Channels.newInputStream(file), remainder).use(stream)
+                            SequenceInputStream(spool.rewind(), remainder).use(stream)
                             return@withNativeListing false
                         }
-                        bytes += length
-                        output.write(buffer, 0, length)
                         length = input.read(buffer)
                     }
                     true
@@ -2108,16 +2106,12 @@ private fun readNativeListing(
             capturing = false
             if (spooled) {
                 work.check()
-                file.position(0)
-                consume(file, bytes)
+                consume(spool)
             }
         }
     } catch (failure: ObservationBudgetReached) {
         if (capturing) captureTimedOut()
         throw failure
-    } finally {
-        work.releaseListingSpool(bytes)
-        Files.deleteIfExists(spool)
     }
 }
 

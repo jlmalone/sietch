@@ -116,7 +116,8 @@ If a native cursor is rejected, Sietch repairs that directory subtree and
 uses streaming enumeration there on retry. Writable volumes still require
 the final directory evidence pass in one cycle.
 
-When a portable listing finishes capturing a large directory, Sietch
+When the portable reader or macOS command-line fallback finishes
+capturing a large directory, Sietch
 can retain one completed spool of up to 64 MiB per enrolled root.
 Traversal can resume from the saved byte position without copying the
 completed listing into SQLite. The spool is discarded if its evidence
