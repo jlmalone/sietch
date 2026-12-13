@@ -921,13 +921,14 @@ private fun collectObservation(
     val os = System.getProperty("os.name")
     val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
     val filesystem = store?.type().orEmpty()
-    val mountScope = if (os == "Linux" && filesystem == "exfat") linuxMountScope(root) else null
+    val requiresMountScope = os == "Linux" && filesystem in setOf("exfat", "xfs")
+    val mountScope = if (requiresMountScope) linuxMountScope(root) else null
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
-        (filesystem == "exfat" && mountScope == null) ||
+        (requiresMountScope && mountScope == null) ||
         (os.startsWith("Mac") && filesystem == "ntfs" && store?.isReadOnly != true)
     ) null else {
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))

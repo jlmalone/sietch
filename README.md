@@ -108,7 +108,7 @@ uses the portable reader on the next scan. Writable volumes still require
 the final directory evidence pass in one cycle.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
 
-Linux exFAT roots can use native listing checkpoints when the kernel provides
+Linux exFAT and XFS roots can use native listing checkpoints when the kernel provides
 a unique mount ID. Sietch binds pending work and reusable hashes to that mount
 and boot. After a remount, it starts a new traversal and rehashes files before
 reusing their results.
