@@ -10,8 +10,10 @@ import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
 import java.io.FilterOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.channels.Channels
 import java.nio.file.FileVisitResult
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.FileSystemException
@@ -22,6 +24,7 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.DELETE_ON_CLOSE
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
@@ -122,12 +125,22 @@ private class ObservationCheckpoint(private val path: Path) {
     }
 }
 
-private class ObservationWork(private val limits: ObservationLimits?) {
+private class ObservationWork(private val limits: ObservationLimits?, val state: Path) {
     private val started = System.nanoTime()
     private var directories = 0L
     private var entries = 0L
     private var newEntries = 0L
     private var bytesHashed = 0L
+    private var nativeSpoolBytes = 0L
+
+    fun reserveNativeSpool(bytes: Int) {
+        if (nativeSpoolBytes + bytes > 64L * 1024 * 1024) {
+            throw IOException("Native directory listing spool budget exhausted")
+        }
+        nativeSpoolBytes += bytes
+    }
+
+    fun releaseNativeSpool(bytes: Long) { nativeSpoolBytes -= bytes }
 
     fun check() {
         if (Thread.currentThread().isInterrupted) throw IOException("Scan interrupted")
@@ -177,7 +190,7 @@ fun observeRoot(
     onMetrics: (ObservationMetrics) -> Unit,
     resolveRoot: () -> Path,
 ): RootObservation {
-    val work = ObservationWork(limits)
+    val work = ObservationWork(limits, state)
     Files.createDirectories(state)
     return FileChannel.open(state.resolve("scan.lock"), CREATE, WRITE).use { channel ->
         val lock = channel.tryLock() ?: throw IOException("A scan is already running")
@@ -375,12 +388,22 @@ private fun walkListed(
         if (changeIndicators(path).first != identity) throw IOException("Directory changed during enumeration")
     }
     val cached = enumeration?.listing(relative, identity)
-    if (cached != null || native) {
-        val listing = cached ?: readNativeListing(path, work)
+    if (cached != null) {
         checkDirectory()
-        val children = listedChildren(path, listing)
-        if (cached == null) enumeration?.recordListing(relative, identity, listing)
-        children.forEach(::walkChild)
+        listedChildren(path, cached).forEach(::walkChild)
+    } else if (native) {
+        readNativeListing(path, work) { stream, size ->
+            checkDirectory()
+            if (size <= MAX_DIRECTORY_LISTING_BYTES) {
+                val listing = stream.readNBytes(size.toInt())
+                if (listing.size.toLong() != size) throw IOException("Incomplete directory listing")
+                val children = listedChildren(path, listing)
+                enumeration?.recordListing(relative, identity, listing)
+                children.forEach(::walkChild)
+            } else {
+                visitSpoolChildren(path, stream, work, ::walkChild)
+            }
+        }
     } else {
         // Spill to ordinary streaming traversal when the one-directory cache
         // ceiling is reached, retaining no partial listing for reuse.
@@ -421,16 +444,59 @@ private fun listedChildren(parent: Path, listing: ByteArray): List<Path> {
     val names = listing.decodeToString(throwOnInvalidSequence = true)
     if (names.isEmpty()) return emptyList()
     if (!names.endsWith('\u0000')) throw IOException("Incomplete directory listing")
-    return names.dropLast(1).split('\u0000').map { name ->
-        val child = Path.of(name)
-        if (child.parent != parent || child.fileName.toString() in setOf(".", "..")) {
-            throw IOException("Directory entry escaped its parent")
+    return names.dropLast(1).split('\u0000').map { checkedListedChild(parent, it) }
+}
+
+private fun checkedListedChild(parent: Path, name: String): Path {
+    val child = Path.of(name)
+    if (child.parent != parent || child.fileName.toString() in setOf(".", "..")) {
+        throw IOException("Directory entry escaped its parent")
+    }
+    return child
+}
+
+private fun visitSpoolChildren(parent: Path, input: InputStream, work: ObservationWork, visit: (Path) -> Unit) {
+    val name = ByteArrayOutputStream()
+    val stream = input.buffered(64 * 1024)
+    while (true) {
+        when (val byte = stream.read()) {
+            -1 -> break
+            0 -> {
+                work.check()
+                visit(checkedListedChild(parent, name.toByteArray().decodeToString(throwOnInvalidSequence = true)))
+                name.reset()
+            }
+            else -> {
+                if (name.size() >= 1024 * 1024) throw IOException("Native directory entry exceeds path budget")
+                name.write(byte)
+            }
         }
-        child
+    }
+    if (name.size() != 0) throw IOException("Incomplete native directory listing")
+}
+
+private fun readNativeListing(path: Path, work: ObservationWork, consume: (InputStream, Long) -> Unit) {
+    val spool = Files.createTempFile(work.state, "native-listing-", ".tmp")
+    var bytes = 0L
+    try {
+        FileChannel.open(spool, READ, WRITE, DELETE_ON_CLOSE, NOFOLLOW_LINKS).use { file ->
+            val output = Channels.newOutputStream(file)
+            copyNativeListing(path, work) { buffer, length ->
+                work.reserveNativeSpool(length)
+                bytes += length
+                output.write(buffer, 0, length)
+            }
+            work.check()
+            file.position(0)
+            consume(Channels.newInputStream(file), bytes)
+        }
+    } finally {
+        work.releaseNativeSpool(bytes)
+        Files.deleteIfExists(spool)
     }
 }
 
-private fun readNativeListing(path: Path, work: ObservationWork): ByteArray {
+private fun copyNativeListing(path: Path, work: ObservationWork, write: (ByteArray, Int) -> Unit) {
     val listingMillis = work.nativeListingMillis()
     val process = ProcessBuilder(
         "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
@@ -439,15 +505,21 @@ private fun readNativeListing(path: Path, work: ObservationWork): ByteArray {
     timer.schedule(object : TimerTask() {
         override fun run() { process.destroyForcibly() }
     }, listingMillis)
-    val limit = MAX_DIRECTORY_LISTING_BYTES
-    return try {
-        val bytes = process.inputStream.use { it.readNBytes(limit + 1) }
-        if (bytes.size > limit || !process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
+    try {
+        process.inputStream.use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                work.check()
+                val count = input.read(buffer)
+                if (count < 0) break
+                write(buffer, count)
+            }
+        }
+        if (!process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
             process.exitValue() != 0
         )
             throw IOException("Native directory enumeration did not complete")
         work.check()
-        bytes
     } finally {
         timer.cancel()
         if (process.isAlive) process.destroyForcibly()
