@@ -267,6 +267,9 @@ the catalog it rechecks every writable file and all live directories and
 ignore rules. A unique mount ID and a readable mount table with no nested
 mounts are required. The writable subset and directory checks must still
 fit within one cycle.
+Within the same traversal, a scoped repair invalidates the affected sealed
+file proofs. Unaffected proofs can be reused when the staged catalog is
+rebuilt, if the path, fingerprint, size and mount still match.
 
 Sietch can also resume final validation on Linux when the enrolled root is the
 root of a dedicated read-only ZFS snapshot mount, the kernel supplies a unique

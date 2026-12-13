@@ -845,7 +845,10 @@ private fun DataInputStream.readPublicationFileRecord(remaining: Long): Pair<Pub
         (Int.SIZE_BYTES + length)
 }
 
-private fun validatePendingFiles(pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork) {
+private fun validatePendingFiles(
+    pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork,
+    checkpoint: EnumerationCheckpoint?,
+) {
     val fileCount = pending.summary.fileCount
     if (fileCount < 0 || pending.fileIndexIdentity != stagedIdentity(files.fileIndex)) {
         throw IOException("Pending observation file index changed")
@@ -892,14 +895,22 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         } else null
         var activeBatch = 0
         val changedFiles = ConcurrentLinkedQueue<String>()
-        fun validate(records: List<PublicationFile>): BooleanArray {
+        fun validate(records: List<PublicationFile>, reuseSealed: Boolean = false): BooleanArray {
             val sealed = BooleanArray(records.size)
-            if (workers == null || records.size == 1) {
+            val scope = pending.evidence.mountScope?.takeIf { mixed && reuseSealed }
+            val remaining = records.indices.filter { index ->
+                val file = records[index]
+                val known = scope != null && checkpoint?.hasSealedFileProof(file.path, file.fingerprint, file.size, scope) == true
+                sealed[index] = known
+                !known
+            }
+            if (workers == null || remaining.size <= 1) {
                 withLinuxStatxBatch {
-                    records.forEachIndexed { index, record -> sealed[index] = pending.evidence.validateFile(root, record, work) }
+                    for (index in remaining) sealed[index] = pending.evidence.validateFile(root, records[index], work)
                 }
             } else {
-                validateBatch(workers, workerCount, records.size, work) { index ->
+                validateBatch(workers, workerCount, remaining.size, work) { position ->
+                    val index = remaining[position]
                     try {
                         sealed[index] = pending.evidence.validateFile(root, records[index], work)
                     } catch (changed: FileEvidenceChanged) {
@@ -908,6 +919,14 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                 }
                 val changed = changedFiles.toList()
                 if (changed.isNotEmpty()) throw FileBatchEvidenceChanged(changed)
+            }
+            if (scope != null && checkpoint != null) {
+                for (index in remaining) {
+                    if (sealed[index]) {
+                        val file = records[index]
+                        checkpoint.recordSealedFileProof(file.path, file.fingerprint, file.size, scope)
+                    }
+                }
             }
             return sealed
         }
@@ -951,7 +970,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                             offset += length
                             record to recordOffset
                         }
-                        val sealed = validate(batch.map { it.first })
+                        val sealed = validate(batch.map { it.first }, reuseSealed = true)
                         if (offsets != null) {
                             val unsealed = ByteBuffer.allocate(count * Long.SIZE_BYTES)
                             for (index in batch.indices) if (!sealed[index]) unsealed.putLong(batch[index].second)
@@ -1547,7 +1566,7 @@ private fun <T : Any> resumePublication(
                 }
             }
             validationPhase = "file metadata validation"
-            validatePendingFiles(pending, files, root, work)
+            validatePendingFiles(pending, files, root, work, enumeration)
             validationPhase = "directory and ignore-rule validation"
             pending.evidence.validateDirectories(resolveRoot, work, enumeration, files.directoryProgress)
         } catch (failure: ObservationBudgetReached) {
