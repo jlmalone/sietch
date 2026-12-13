@@ -20,6 +20,7 @@ dependencies {
     implementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
     implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
 
     // SQLite for ContentLocationRegistry
     implementation("org.xerial:sqlite-jdbc:3.47.1.0")

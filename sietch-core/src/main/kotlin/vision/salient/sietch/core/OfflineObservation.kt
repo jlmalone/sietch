@@ -3,7 +3,9 @@ package vision.salient.sietch.core
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileVisitResult
 import java.nio.file.FileSystemException
@@ -14,10 +16,10 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
-import java.security.MessageDigest
 import java.time.Instant
 import java.util.Timer
 import java.util.TimerTask
@@ -49,8 +51,19 @@ data class ObservationLimits(val seconds: Long, val entries: Long, val bytesHash
 
 data class ObservationMetrics(val directories: Long, val entries: Long, val bytesHashed: Long, val elapsedMillis: Long)
 
+@Serializable
+private data class PartialFileHash(
+    val format: String,
+    val relativePath: String,
+    val fingerprint: String,
+    val size: Long,
+    val offset: Long,
+    val digestState: ByteArray,
+)
+
 private class ObservationCheckpoint(private val path: Path) {
     private val files = linkedMapOf<String, ObservedFile>()
+    private val partialPath = path.resolveSibling("partial-sha256.json")
     private var pending = 0
 
     init {
@@ -61,6 +74,25 @@ private class ObservationCheckpoint(private val path: Path) {
     }
 
     fun find(path: String): ObservedFile? = files[path]
+
+    fun partial(relativePath: String, fingerprint: String, size: Long): PartialFileHash? {
+        if (!Files.isRegularFile(partialPath, NOFOLLOW_LINKS) || Files.size(partialPath) > 262_144) return null
+        return runCatching { Json.decodeFromString<PartialFileHash>(Files.readString(partialPath)) }
+            .getOrNull()?.takeIf {
+                it.format == PARTIAL_FORMAT && it.relativePath == relativePath &&
+                    it.fingerprint == fingerprint && it.size == size && it.offset in 1 until size &&
+                    it.digestState.size in 16..256 &&
+                    // The versioned provider encodes the consumed byte count at offset 8.
+                    ByteBuffer.wrap(it.digestState).getLong(8) == it.offset
+            }
+    }
+
+    fun savePartial(relativePath: String, fingerprint: String, size: Long, offset: Long, digest: SHA256Digest) {
+        val partial = PartialFileHash(PARTIAL_FORMAT, relativePath, fingerprint, size, offset, digest.encodedState)
+        replaceObservation(partialPath, Json.encodeToString(PartialFileHash.serializer(), partial))
+    }
+
+    fun discardPartial() { Files.deleteIfExists(partialPath) }
 
     fun record(file: ObservedFile) {
         files.remove(file.relativePath)
@@ -80,6 +112,7 @@ private class ObservationCheckpoint(private val path: Path) {
     private companion object {
         const val MAX_BYTES = 8 * 1024 * 1024
         const val MAX_ENTRIES = 20_000
+        const val PARTIAL_FORMAT = "sha256-bcprov-1.87"
     }
 }
 
@@ -101,12 +134,6 @@ private class ObservationWork(private val limits: ObservationLimits?) {
         if (limits != null && entries >= limits.entries) throw IOException("Scan entry budget exhausted")
         entries++
         if (directory) directories++
-    }
-
-    fun bytesAvailable(size: Long) {
-        check()
-        if (limits != null && size > limits.bytesHashed - bytesHashed)
-            throw IOException("Scan hash budget exhausted")
     }
 
     fun hashAllowance(bufferSize: Int): Int =
@@ -150,6 +177,7 @@ fun observeRoot(
                 }
                 replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
                 runCatching { Files.deleteIfExists(checkpointPath) }
+                runCatching { checkpoint.discardPartial() }
                 observation
             } catch (failure: Exception) {
                 try {
@@ -223,7 +251,10 @@ private fun collectObservation(
             val (fingerprint, size) = changeIndicators(file)
             val cached = sequenceOf(previousFiles[path], checkpoint.find(path)).filterNotNull()
                 .firstOrNull { it.fingerprint == fingerprint && it.size == size }
-            val observed = cached ?: ObservedFile(path, hashObservedFile(file, size, work), size, fingerprint, Instant.now().toString())
+            val observed = cached ?: ObservedFile(
+                path, hashObservedFile(file, path, fingerprint, size, work, checkpoint),
+                size, fingerprint, Instant.now().toString(),
+            )
             if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
             if (cached == null) checkpoint.record(observed)
             files += observed
@@ -294,22 +325,53 @@ private fun walkNative(path: Path, visitor: SimpleFileVisitor<Path>, work: Obser
     visitor.postVisitDirectory(path, null)
 }
 
-private fun hashObservedFile(file: Path, size: Long, work: ObservationWork): String {
-    val digest = MessageDigest.getInstance("SHA-256")
-    work.bytesAvailable(size)
-    Files.newInputStream(file, NOFOLLOW_LINKS).use { input ->
+private fun hashObservedFile(
+    file: Path,
+    relativePath: String,
+    fingerprint: String,
+    size: Long,
+    work: ObservationWork,
+    checkpoint: ObservationCheckpoint,
+): String {
+    val partial = checkpoint.partial(relativePath, fingerprint, size)
+    val restored = partial?.let { runCatching { SHA256Digest(it.digestState) }.getOrNull() }
+    val digest = restored ?: SHA256Digest()
+    var offset = if (restored == null) 0L else requireNotNull(partial).offset
+    var persisted = offset
+    val expected = fingerprint to size
+    fun persistProgress() {
+        if (offset <= persisted || offset >= size) return
+        if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
+        checkpoint.savePartial(relativePath, fingerprint, size, offset, digest)
+        persisted = offset
+    }
+    FileChannel.open(file, READ, NOFOLLOW_LINKS).use { input ->
+        if (changeIndicators(file) != expected) throw IOException("File changed before hashing")
+        input.position(offset)
         val buffer = ByteArray(64 * 1024)
-        var remaining = size
-        while (remaining > 0) {
-            work.check()
-            val count = input.read(buffer, 0, minOf(remaining, work.hashAllowance(buffer.size).toLong()).toInt())
-            if (count < 0) throw IOException("File shortened during hashing")
+        val bytes = ByteBuffer.wrap(buffer)
+        while (offset < size) {
+            try {
+                work.check()
+                if (work.hashAllowance(buffer.size) == 0) throw IOException("Scan hash budget exhausted")
+            } catch (error: IOException) {
+                if (!Thread.currentThread().isInterrupted) persistProgress()
+                throw error
+            }
+            bytes.clear()
+            bytes.limit(minOf(size - offset, work.hashAllowance(buffer.size).toLong()).toInt())
+            val count = input.read(bytes)
+            if (count <= 0) throw IOException("File could not be read to its expected size")
             work.hashed(count)
             digest.update(buffer, 0, count)
-            remaining -= count
+            offset += count
+            if (offset - persisted >= 64L * 1024 * 1024) persistProgress()
         }
     }
-    return digest.digest().joinToString("") { "%02x".format(it) }
+    if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
+    val hash = ByteArray(digest.digestSize)
+    digest.doFinal(hash, 0)
+    return hash.joinToString("") { "%02x".format(it) }
 }
 
 /** Reuse requires matching device, inode, ctime, mtime and size at the same relative name. */
