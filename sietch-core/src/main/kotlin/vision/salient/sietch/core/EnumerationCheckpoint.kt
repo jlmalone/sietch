@@ -381,6 +381,18 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending++
     }
 
+    fun repairFile(path: String) {
+        transactListing {
+            connection.prepareStatement("DELETE FROM $workingTable WHERE sort_key=?").use {
+                it.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
+                it.executeUpdate()
+            }
+            deleteListing(path, "observed_files")
+            rewindAncestors(path) {}
+        }
+        pending++
+    }
+
     private fun repairSubtree(check: () -> Unit) {
         val path = connection.createStatement().use {
             it.executeQuery("SELECT path FROM traversal_repair WHERE id=1").use { rows ->
@@ -407,6 +419,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 } while (deleted > 0)
             }
         }
+        rewindAncestors(path, check)
+        connection.createStatement().use { it.executeUpdate("DELETE FROM traversal_repair WHERE id=1") }
+        pending++
+        flush()
+    }
+
+    private fun rewindAncestors(path: String, check: () -> Unit) {
         var ancestor = path.substringBeforeLast('/', "")
         connection.prepareStatement("UPDATE traversal_directories SET complete=0, listing_offset=0 WHERE path=?").use { rewind ->
             do {
@@ -418,9 +437,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 ancestor = ancestor.substringBeforeLast('/', "")
             } while (true)
         }
-        connection.createStatement().use { it.executeUpdate("DELETE FROM traversal_repair WHERE id=1") }
-        pending++
-        flush()
     }
 
     fun listing(path: String, identity: String): InputStream? {

@@ -67,6 +67,8 @@ root or changed directory and ignore evidence invalidates saved progress.
 When validation identifies a changed subtree, the next cycle clears that
 subtree's pending rows in bounded batches and rewinds its ancestors.
 Completed sibling subtrees remain reusable. A changed root starts a new traversal.
+When final validation finds an in-place file edit, it drops that file's staged
+row and rewinds the ancestors needed to revisit it.
 When the cache fills, new listings can reclaim space from completed
 directories and prior scans. Listings for unfinished directories stay pinned.
 If a listing exceeds cache capacity, that directory still uses a streaming

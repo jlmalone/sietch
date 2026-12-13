@@ -22,6 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.Channels
 import java.nio.file.FileVisitResult
+import java.nio.file.AccessDeniedException
 import java.nio.file.DirectoryIteratorException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
@@ -224,6 +225,16 @@ internal open class TraversalChanged(message: String) : IOException(message)
 
 internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
     TraversalChanged("Directory membership or ignore evidence changed")
+
+private class FileEvidenceChanged(val relativeFile: String) : TraversalChanged("Staged file evidence changed")
+
+private fun EnumerationCheckpoint.invalidateEvidence(failure: Exception) {
+    when (failure) {
+        is DirectoryEvidenceChanged -> repairDirectory(failure.relativeDirectory)
+        is FileEvidenceChanged -> repairFile(failure.relativeFile)
+        else -> resetTraversal()
+    }
+}
 
 @Serializable
 private data class PublicationEvidence(
@@ -516,10 +527,18 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                     val bytes = ByteArray(length)
                     input.readFully(bytes)
                     val file = Json.decodeFromString(PublicationFile.serializer(), bytes.decodeToString(throwOnInvalidSequence = true))
-                    val indicators = changeIndicators(publicationPath(root, file.path), regularOnly = true)
-                    if (indicators.fingerprint != file.fingerprint || indicators.size != file.size ||
-                        indicators.device.toString() != pending.evidence.device
-                    ) throw IOException("Pending observation file changed")
+                    val path = publicationPath(root, file.path)
+                    val indicators = try {
+                        changeIndicators(path, regularOnly = true)
+                    } catch (_: NoSuchFileException) {
+                        throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+                    }
+                    if (indicators.device.toString() != pending.evidence.device) {
+                        throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+                    }
+                    if (indicators.fingerprint != file.fingerprint || indicators.size != file.size) {
+                        throw FileEvidenceChanged(file.path)
+                    }
                     cursor = cursor.copy(offset = cursor.offset + Int.SIZE_BYTES + length, checkedFiles = cursor.checkedFiles + 1)
                     if (cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
                 }
@@ -763,8 +782,7 @@ private fun <T : Any> observeRootResult(
                     try {
                         if (failure is TraversalChanged || failure is NoSuchFileException || failure is SerializationException) {
                             pendingFiles.discard()
-                            if (failure is DirectoryEvidenceChanged) enumeration?.repairDirectory(failure.relativeDirectory)
-                            else enumeration?.resetTraversal()
+                            enumeration?.invalidateEvidence(failure)
                         }
                         checkpoint.flush()
                         enumeration?.flush()
@@ -835,11 +853,12 @@ private fun <T : Any> resumePublication(
         throw failure
     } catch (failure: Exception) {
         if (Thread.currentThread().isInterrupted) throw failure
+        if (failure is FileSystemException && (failure is AccessDeniedException ||
+                failure.reason in setOf("Permission denied", "Operation not permitted"))) throw failure
         // An invalid candidate is disposable. The previous published root
         // remains authoritative and the next traversal can still reuse hashes.
         files.discard()
-        if (failure is DirectoryEvidenceChanged) enumeration?.repairDirectory(failure.relativeDirectory)
-        else enumeration?.resetTraversal()
+        enumeration?.invalidateEvidence(failure)
         return null
     }
     if (!candidate.first) Files.move(files.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
