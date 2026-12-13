@@ -425,7 +425,7 @@ private data class PublicationEvidence(
         }
     }
 
-    fun validate(
+    fun validateDirectories(
         resolveRoot: () -> Path, work: ObservationWork, checkpoint: EnumerationCheckpoint? = null,
         progress: Path? = null,
     ) {
@@ -566,9 +566,6 @@ private data class PublicationEvidence(
         } finally {
             if (workersStarted) workers.shutdownNow()
         }
-        val finalRoot = checkedRoot(resolveRoot)
-        requireSnapshot(finalRoot, work)
-        work.check()
     }
 }
 
@@ -1232,7 +1229,9 @@ private fun <T : Any> observeRootResult(
                             for (file in result.observation.files) {
                                 result.evidence.validateFile(root, PublicationFile(file.relativePath, file.size, file.fingerprint), work)
                             }
-                            result.evidence.validate(resolveRoot, work)
+                            result.evidence.validateDirectories(resolveRoot, work)
+                            result.evidence.requireSnapshot(result.evidence.checkedRoot(resolveRoot), work)
+                            work.check()
                         }
                         when {
                             result.unchanged && enumeration == null -> {
@@ -1363,7 +1362,7 @@ private fun <T : Any> resumePublication(
             validationPhase = "file metadata validation"
             validatePendingFiles(pending, files, root, work)
             validationPhase = "directory and ignore-rule validation"
-            pending.evidence.validate(resolveRoot, work, enumeration, files.directoryProgress)
+            pending.evidence.validateDirectories(resolveRoot, work, enumeration, files.directoryProgress)
         } catch (failure: ObservationBudgetReached) {
             val recovery = when {
                 pending.evidence.requireVerityFiles -> "Sealed file checks are preserved and live directory checks restart next cycle"
@@ -1372,12 +1371,10 @@ private fun <T : Any> resumePublication(
             }
             throw ObservationBudgetReached("Final $validationPhase deferred. ${failure.message}. $recovery", failure)
         }
-        val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
-        if (baseIdentity != liveBaseIdentity) throw IOException("Published base observation was replaced")
-        checkStagedFiles(pending)
         work.check()
         val verityFiles = pending.evidence.requireVerityFiles && summary.fileCount > 0
         if (!pending.unchanged) {
+            checkStagedFiles(pending)
             val receipt = PublicationCommit(
                 renameIdentity(files.observation), summary, pending.evidence.directoryEpoch, pending.evidence.hashCacheScope,
                 Instant.now().toString(), pending.evidence.snapshotKind, verityFiles,
@@ -1386,6 +1383,9 @@ private fun <T : Any> resumePublication(
         }
         // The receipt can block on storage while the enrolled root is remounted.
         pending.evidence.requireSnapshot(pending.evidence.checkedRoot(resolveRoot), work)
+        val liveBaseIdentity = if (Files.notExists(current, NOFOLLOW_LINKS)) null else stagedIdentity(current)
+        if (baseIdentity != liveBaseIdentity) throw IOException("Published base observation was replaced")
+        checkStagedFiles(pending)
         pending.unchanged to PublicationResult(
             summary, value, pending.evidence.hashCacheScope, pending.evidence.snapshotKind, verityFiles,
         )
