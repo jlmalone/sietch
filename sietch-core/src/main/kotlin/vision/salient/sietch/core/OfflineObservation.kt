@@ -388,9 +388,10 @@ private data class PublicationEvidence(
                     throw DirectoryEvidenceChanged(directory.path)
                 }
                 val ignoreFile = path.resolve(".sietchignore")
-                val actualIgnore = ignoreFingerprint(ignoreFile)
-                if (actualIgnore != directory.ignoreFingerprint ||
-                    actualIgnore != null && !matchesScopedMount(ignoreFile, mountScope)
+                val actualIgnore = ignoreIndicators(ignoreFile)
+                val ignoreFingerprint = actualIgnore?.let { "${it.fingerprint}:${it.size}" }
+                if (ignoreFingerprint != directory.ignoreFingerprint ||
+                    actualIgnore != null && (actualIgnore.device.toString() != device || !matchesScopedMount(ignoreFile, mountScope))
                 ) throw DirectoryEvidenceChanged(directory.path)
                 if (actualIgnore != null) requireApfsAttachment(ignoreFile)
             } catch (_: NoSuchFileException) {
@@ -818,8 +819,6 @@ private fun ignoreIndicators(path: Path): ChangeIndicators? {
     return indicators
 }
 
-private fun ignoreFingerprint(path: Path): String? = ignoreIndicators(path)?.let { "${it.fingerprint}:${it.size}" }
-
 internal fun stagedIdentity(path: Path): String =
     changeIndicators(path, regularOnly = true).let { "${it.fingerprint}:${it.size}" }
 
@@ -1241,7 +1240,7 @@ private fun collectObservation(
 
             val ignoreFile = dir.resolve(".sietchignore")
             val before = ignoreIndicators(ignoreFile)
-            if (before != null && !matchesScopedMount(ignoreFile, mountScope)) {
+            if (before != null && (before.device != device || !matchesScopedMount(ignoreFile, mountScope))) {
                 throw IOException("Nested mount prevents reading enrolled ignore rules")
             }
             val evidence = PublicationDirectory(
@@ -1283,8 +1282,9 @@ private fun collectObservation(
 
             val path = relative.toString()
             val expected = changeIndicators(file, regularOnly = true)
-            if (!matchesScopedMount(file, mountScope)) throw IOException("Nested mount prevents complete enumeration")
-            if (expected.device != device) return FileVisitResult.CONTINUE
+            if (expected.device != device || !matchesScopedMount(file, mountScope)) {
+                throw IOException("Nested mount prevents complete enumeration")
+            }
             val (fingerprint, size) = expected
             val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
             val cached = previousFile?.takeIf { reusePublished && it.fingerprint == fingerprint && it.size == size }
