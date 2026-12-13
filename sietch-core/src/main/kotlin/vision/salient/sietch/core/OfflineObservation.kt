@@ -1855,17 +1855,16 @@ private fun walkListed(
     } else if (pageBackend != null && enumeration != null && tryNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
     } else if (native && enumeration?.streamsNativeListing(relative) == true) {
-        val parentBytes = (path.toString().trimEnd('/') + "/").encodeToByteArray()
         visitStreamedListing(enumeration, nativeNames = true) { accept ->
             work.nativeListing {
                 withNativeListing(path, work) { input ->
                     visitListingRecords(input, work, offset = 0) { record, _ ->
-                        if (record.size <= parentBytes.size || parentBytes.indices.any { record[it] != parentBytes[it] }) {
+                        if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
                             throw IOException("Directory entry escaped its parent")
                         }
                         // Replayed names have already passed path validation.
                         // Match their original bytes before walking any new child.
-                        accept(record, parentBytes.size) {
+                        accept(record, 2) {
                             checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
                         }
                     }
@@ -1928,9 +1927,9 @@ private fun walkListed(
                     work.check()
                     val listing = buffered
                     if (listing != null || spool != null) {
-                        val name = child.toString()
-                        if (Path.of(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
-                        val bytes = name.toByteArray(Charsets.UTF_8) + 0.toByte()
+                        val name = child.fileName.toString()
+                        if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
+                        val bytes = ("./$name").encodeToByteArray() + 0.toByte()
                         if (listing != null && listing.size() + bytes.size <= MAX_DIRECTORY_LISTING_BYTES) {
                             listing.write(bytes)
                             continue
@@ -2035,7 +2034,16 @@ private class ListingSpool(private val work: ObservationWork) : AutoCloseable {
 }
 
 private fun checkedListedChild(parent: Path, name: String): Path {
-    val child = Path.of(name)
+    val child = if (name.startsWith("./")) {
+        val basename = name.substring(2)
+        if (basename.isEmpty() || '/' in basename || basename == "." || basename == "..") {
+            throw IOException("Directory entry escaped its parent")
+        }
+        parent.resolve(basename)
+    } else {
+        // Earlier captures stored absolute paths.
+        Path.of(name)
+    }
     if (child.parent != parent || child.fileName.toString() in setOf(".", "..")) {
         throw IOException("Directory entry escaped its parent")
     }
@@ -2119,8 +2127,8 @@ private fun readNativeListing(
 private fun <T> withNativeListing(path: Path, work: ObservationWork, read: (InputStream) -> T): T {
     work.check()
     val process = ProcessBuilder(
-        "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
-    ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        "/usr/bin/find", "-x", ".", "-mindepth", "1", "-maxdepth", "1", "-print0",
+    ).directory(path.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start()
     val timer = Timer(true)
     val timedOut = AtomicBoolean()
     try {
