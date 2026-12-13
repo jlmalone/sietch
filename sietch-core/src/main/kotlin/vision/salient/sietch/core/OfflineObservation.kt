@@ -2066,24 +2066,30 @@ private fun walkListed(
             ).apply { initCause(failure) }
         }
     }
-    fun visitRawStream(state: EnumerationCheckpoint, readInput: ((InputStream) -> Unit) -> Unit) {
-        visitStreamedListing(state, nativeNames = true) { accept ->
-            readInput { input ->
-                visitListingRecords(input, work, offset = 0) { record, _ ->
-                    if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
-                        throw IOException("Directory entry escaped its parent")
-                    }
-                    // Replayed names already passed path validation.
-                    accept(record, 2) {
-                        checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
-                    }
-                }
+    fun replayBufferedNames(input: InputStream, accept: (ByteArray, Int, () -> Path) -> Unit) {
+        visitListingRecords(input, work, offset = 0) { record, _ ->
+            if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
+                throw IOException("Directory entry escaped its parent")
+            }
+            accept(record, 2) {
+                checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
             }
         }
     }
     fun streamFind(state: EnumerationCheckpoint, listingPath: Path, linuxFind: Boolean = false) {
-        visitRawStream(state) { consume ->
-            work.nativeListing { withNativeListing(listingPath, work, linuxFind, consume) }
+        visitStreamedListing(state, nativeNames = true) { accept ->
+            work.nativeListing {
+                withNativeListing(listingPath, work, linuxFind) { input -> replayBufferedNames(input, accept) }
+            }
+        }
+    }
+    fun visitUncachedListing(input: InputStream, nativeNames: Boolean) {
+        if (enumeration == null) {
+            checkDirectory()
+            visitListing(input, persisted = false)
+        } else {
+            enumeration.rememberStreamingListing(relative)
+            visitStreamedListing(enumeration, nativeNames) { accept -> replayBufferedNames(input, accept) }
         }
     }
     fun portableName(child: Path): ByteArray {
@@ -2104,11 +2110,7 @@ private fun walkListed(
         }
         enumeration.rememberStreamingListing(relative)
         visitStreamedListing(enumeration, nativeNames = false) { accept ->
-            visitListingRecords(input, work, offset = 0) { record, _ ->
-                accept(record, 2) {
-                    checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
-                }
-            }
+            replayBufferedNames(input, accept)
             accept(portableName(first), 0) { first }
             for (child in children) accept(portableName(child), 0) { child }
         }
@@ -2131,13 +2133,7 @@ private fun walkListed(
             enumeration?.rememberStreamingListing(relative)
             enumeration?.requestPriorityCapture(relative, identity, native = true)
         }, stream = {
-            if (enumeration != null) {
-                enumeration.rememberStreamingListing(relative)
-                visitRawStream(enumeration) { consume -> consume(it) }
-            } else {
-                checkDirectory()
-                visitListing(it, persisted = false)
-            }
+            visitUncachedListing(it, nativeNames = true)
         }) { spool ->
             checkDirectory()
             if (spool.size <= MAX_DIRECTORY_LISTING_BYTES) {
@@ -2145,15 +2141,17 @@ private fun walkListed(
                 if (listing.size.toLong() != spool.size) throw IOException("Incomplete directory listing")
                 if (listing.isNotEmpty() && listing.last() != 0.toByte()) throw IOException("Incomplete directory listing")
                 persisted = enumeration?.recordListing(relative, identity, listing) == true
-                if (!persisted) visitListing(listing.inputStream(), persisted = false)
+                if (!persisted) visitUncachedListing(listing.inputStream(), nativeNames = true)
             } else {
                 val retained = enumeration?.recordCompletedSpool(relative, identity, spool.size, spool::retain) == true
-                persisted = retained ||
-                    enumeration?.recordLargeListing(relative, identity, spool.size, spool.rewind(), work::check) == true
-                if (!persisted) {
-                    checkDirectory()
-                    visitListing(spool.rewind(), persisted = false)
+                try {
+                    persisted = retained ||
+                        enumeration?.recordLargeListing(relative, identity, spool.size, spool.rewind(), work::check) == true
+                } catch (failure: ObservationBudgetReached) {
+                    enumeration?.rememberStreamingListing(relative)
+                    throw failure
                 }
+                if (!persisted) visitUncachedListing(spool.rewind(), nativeNames = true)
             }
         }
         if (persisted) {
@@ -2239,11 +2237,13 @@ private fun walkListed(
                 persisted = retained ||
                     enumeration?.recordLargeListing(relative, identity, spill.size, spill.rewind(), work::check) == true
                 checkDirectory()
-                visitListing(spill.rewind(), persisted)
+                if (persisted) visitListing(spill.rewind(), persisted = true)
+                else visitUncachedListing(spill.rewind(), nativeNames = false)
             } else {
                 buffered?.toByteArray()?.let { listing ->
                     persisted = enumeration?.recordListing(relative, identity, listing) == true
-                    visitListing(listing.inputStream(), persisted)
+                    if (persisted) visitListing(listing.inputStream(), persisted = true)
+                    else visitUncachedListing(listing.inputStream(), nativeNames = false)
                 }
             }
         } catch (failure: DirectoryIteratorException) {
