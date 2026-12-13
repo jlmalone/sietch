@@ -82,6 +82,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_rejected_native_directories (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_portable_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_native_stream_prefixes (path TEXT PRIMARY KEY, entries INTEGER NOT NULL, digest BLOB NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_stalled_prefixes (path TEXT NOT NULL, native INTEGER NOT NULL, PRIMARY KEY(path, native))")
             it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_output (
                     sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
@@ -384,8 +385,25 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     private fun traversalTables() = listOf(
         "traversal_directories", "traversal_native_positions", "traversal_native_page_progress", "traversal_streaming_listings",
         "traversal_rejected_native_directories",
-        prefixTable(false), prefixTable(true), workingTable,
+        prefixTable(false), prefixTable(true), "traversal_stalled_prefixes", workingTable,
     )
+
+    fun stalledListingPrefix(path: String, native: Boolean): Boolean =
+        connection.prepareStatement("SELECT 1 FROM traversal_stalled_prefixes WHERE path=? AND native=?").use {
+            it.setString(1, path)
+            it.setInt(2, if (native) 1 else 0)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+
+    fun markListingPrefixStalled(path: String, native: Boolean, stalled: Boolean) {
+        val sql = if (stalled) "INSERT OR IGNORE INTO traversal_stalled_prefixes VALUES (?,?)"
+            else "DELETE FROM traversal_stalled_prefixes WHERE path=? AND native=?"
+        connection.prepareStatement(sql).use {
+            it.setString(1, path)
+            it.setInt(2, if (native) 1 else 0)
+            pending += it.executeUpdate()
+        }
+    }
 
     fun listingPrefix(path: String, native: Boolean): ListingPrefix? =
         connection.prepareStatement("SELECT entries, digest FROM ${prefixTable(native)} WHERE path=?").use {
@@ -746,6 +764,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 deleteListing(ancestor, "traversal_native_page_progress")
                 deleteListing(ancestor, prefixTable(false))
                 deleteListing(ancestor, prefixTable(true))
+                deleteListing(ancestor, "traversal_stalled_prefixes")
                 for (table in listingTables) deleteListing(ancestor, table)
                 if (ancestor.isEmpty()) break
                 ancestor = ancestor.substringBeforeLast('/', "")

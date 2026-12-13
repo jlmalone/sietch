@@ -2002,8 +2002,9 @@ private fun walkListed(
                 digest.update(record, nameStart, nameEnd - nameStart)
                 digest.update(0.toByte())
                 entries++
-                if (entries == replayEntries && !digestPrefix().contentEquals(requireNotNull(saved).digest)) {
-                    throw DirectoryEvidenceChanged(relative)
+                if (entries == replayEntries) {
+                    if (!digestPrefix().contentEquals(requireNotNull(saved).digest)) throw DirectoryEvidenceChanged(relative)
+                    state.markListingPrefixStalled(relative, nativeNames, stalled = false)
                 }
                 if (entries - savedEntries >= 128) persistPrefix()
             }
@@ -2012,6 +2013,7 @@ private fun walkListed(
             throw failure.cause ?: failure
         } catch (failure: ObservationBudgetReached) {
             if (entries < replayEntries) {
+                state.markListingPrefixStalled(relative, nativeNames, stalled = true)
                 throw ObservationBudgetReached(
                     "Directory replay reached the scan deadline after $entries of $replayEntries saved entries. " +
                         "The saved prefix and published catalog are retained.",
@@ -2223,9 +2225,12 @@ private fun walkListed(
     } else if (enumeration?.streamsNativeListing(relative) == true) {
         val portableEntries = enumeration.listingPrefix(relative, native = false)?.entries ?: 0L
         val nativeEntries = enumeration.listingPrefix(relative, native = true)?.entries ?: 0L
-        // A native slot may become free again after a Java fallback. Keep the
-        // reader with the most completed work so its saved prefix is reused.
-        val linuxDirectory = if (nativeEntries >= portableEntries && work.canStartNativeListing()) {
+        val portableStalled = enumeration.stalledListingPrefix(relative, native = false)
+        val nativeStalled = enumeration.stalledListingPrefix(relative, native = true)
+        // Try a reader whose prefix has not exhausted a cycle. Each reader
+        // still verifies its own prefix before skipping any entries.
+        val preferNative = if (portableStalled == nativeStalled) nativeEntries >= portableEntries else portableStalled
+        val linuxDirectory = if (preferNative && work.canStartNativeListing()) {
             linuxFindDirectory(path)
         } else null
         if (linuxDirectory != null) {
