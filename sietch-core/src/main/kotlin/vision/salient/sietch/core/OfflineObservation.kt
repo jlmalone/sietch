@@ -3,6 +3,7 @@ package vision.salient.sietch.core
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
@@ -221,6 +222,18 @@ private data class PendingPublication(
 )
 
 @Serializable
+private data class AssemblySeed(
+    val baseRevision: Long?, val baseObservedAt: String?, val header: RootObservation,
+    val fileCount: Int, val unchanged: Boolean, val evidence: PublicationEvidence,
+)
+
+@Serializable
+private data class AssemblyCursor(
+    val observationKey: String, val indexKey: String,
+    val rows: Int, val lastPath: String?, val observationBytes: Long, val indexBytes: Long,
+)
+
+@Serializable
 private data class PublicationProgress(val fileIndexIdentity: String, val offset: Long, val checkedFiles: Int)
 
 @Serializable
@@ -231,10 +244,14 @@ private class PublicationFiles(state: Path) {
     val marker: Path = state.resolve("pending-publication.json")
     val fileIndex: Path = state.resolve("pending-file-evidence.bin")
     val progress: Path = state.resolve("pending-file-validation.json")
+    val assembly: Path = state.resolve("pending-catalog-assembly.json")
+    val assemblyCursor: Path = state.resolve("pending-catalog-cursor.json")
 
     fun discard() {
         Files.deleteIfExists(marker)
         Files.deleteIfExists(progress)
+        Files.deleteIfExists(assembly)
+        Files.deleteIfExists(assemblyCursor)
         Files.deleteIfExists(fileIndex)
         Files.deleteIfExists(observation)
     }
@@ -242,17 +259,83 @@ private class PublicationFiles(state: Path) {
 
 private const val MAX_PUBLICATION_FILE_RECORD = 1024 * 1024
 
-private fun writePublicationIndex(path: Path, files: List<ObservedFile>, work: ObservationWork) {
-    DataOutputStream(Files.newOutputStream(path).buffered(64 * 1024)).use { output ->
-        for (file in files) {
-            work.check()
-            val record = PublicationFile(file.relativePath, file.size, file.fingerprint)
-            val bytes = Json.encodeToString(PublicationFile.serializer(), record).encodeToByteArray()
-            if (bytes.size > MAX_PUBLICATION_FILE_RECORD) throw IOException("Pending file record exceeds size limit")
-            output.writeInt(bytes.size)
-            output.write(bytes)
+private fun assemblyFileKey(path: Path): String {
+    val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    if (!attrs.isRegularFile || attrs.fileKey() == null) throw IOException("Invalid catalog assembly file")
+    return attrs.fileKey().toString()
+}
+
+private fun assembleCatalog(files: PublicationFiles, seed: AssemblySeed, checkpoint: EnumerationCheckpoint, work: ObservationWork) {
+    val start = if (Files.isRegularFile(files.assemblyCursor, NOFOLLOW_LINKS)) {
+        readPublicationFile(files.assemblyCursor, AssemblyCursor.serializer(), work)
+    } else {
+        val header = Json.encodeToString(RootObservation.serializer(), seed.header)
+        if (!header.endsWith("\"files\":[]}") || seed.fileCount < 0) throw TraversalChanged("Invalid catalog assembly header")
+        val prefix = header.removeSuffix("[]}") + "["
+        replaceObservation(files.observation, prefix)
+        replaceObservation(files.fileIndex, "")
+        AssemblyCursor(assemblyFileKey(files.observation), assemblyFileKey(files.fileIndex), 0, null, Files.size(files.observation), 0)
+            .also { replaceObservation(files.assemblyCursor, Json.encodeToString(AssemblyCursor.serializer(), it)) }
+    }
+    if (start.rows !in 0..seed.fileCount || (start.lastPath == null) != (start.rows == 0) ||
+        start.observationBytes < 0 || start.indexBytes < 0 ||
+        start.observationKey != assemblyFileKey(files.observation) || start.indexKey != assemblyFileKey(files.fileIndex)
+    ) throw TraversalChanged("Catalog assembly state no longer matches its candidate")
+    var cursor = start
+    FileChannel.open(files.observation, WRITE, NOFOLLOW_LINKS).use { observation ->
+        FileChannel.open(files.fileIndex, WRITE, NOFOLLOW_LINKS).use { index ->
+            if (observation.size() < start.observationBytes || index.size() < start.indexBytes) {
+                throw TraversalChanged("Catalog assembly output is truncated")
+            }
+            observation.truncate(start.observationBytes).position(start.observationBytes)
+            index.truncate(start.indexBytes).position(start.indexBytes)
+            val output = Channels.newOutputStream(observation).buffered(64 * 1024)
+            val records = DataOutputStream(Channels.newOutputStream(index).buffered(64 * 1024))
+            fun persist() {
+                output.flush()
+                records.flush()
+                observation.force(true)
+                index.force(true)
+                cursor = cursor.copy(observationBytes = observation.position(), indexBytes = index.position())
+                replaceObservation(files.assemblyCursor, Json.encodeToString(AssemblyCursor.serializer(), cursor))
+            }
+            try {
+                while (cursor.rows < seed.fileCount) {
+                    work.check()
+                    val page = checkpoint.stagedFilePage(cursor.lastPath)
+                    if (page.isEmpty()) throw TraversalChanged("Catalog assembly is missing staged rows")
+                    for (file in page) {
+                        work.check()
+                        val record = PublicationFile(file.relativePath, file.size, file.fingerprint)
+                        val bytes = Json.encodeToString(PublicationFile.serializer(), record).encodeToByteArray()
+                        if (bytes.size > MAX_PUBLICATION_FILE_RECORD || cursor.rows >= seed.fileCount) {
+                            throw TraversalChanged("Invalid staged catalog assembly row")
+                        }
+                        if (cursor.rows > 0) output.write(','.code)
+                        output.write(Json.encodeToString(ObservedFile.serializer(), file).encodeToByteArray())
+                        records.writeInt(bytes.size)
+                        records.write(bytes)
+                        cursor = cursor.copy(rows = cursor.rows + 1, lastPath = file.relativePath)
+                    }
+                }
+            } catch (failure: ObservationBudgetReached) {
+                if (cursor.rows != start.rows) {
+                    try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
+                }
+                throw failure
+            }
+            persist()
+            output.write(byteArrayOf(']'.code.toByte(), '}'.code.toByte()))
+            output.flush()
+            observation.force(true)
         }
-        work.check()
+    }
+    replaceObservationFile(files.marker) { file ->
+        val pending = PendingPublication(
+            seed.baseRevision, seed.baseObservedAt, stagedIdentity(files.observation),
+            seed.evidence, stagedIdentity(files.fileIndex), seed.fileCount, seed.unchanged,
+        )
+        writePublicationFile(file, PendingPublication.serializer(), pending, work)
     }
 }
 
@@ -391,6 +474,16 @@ fun observeRoot(
                     }
                     work.check()
                     require(previous == null || previous.originId == originId && previous.rootId == rootId)
+                    if (enumeration != null && Files.notExists(pendingFiles.marker, NOFOLLOW_LINKS) &&
+                        Files.isRegularFile(pendingFiles.assembly, NOFOLLOW_LINKS)
+                    ) {
+                        val seed = readPublicationFile(pendingFiles.assembly, AssemblySeed.serializer(), work)
+                        if (seed.baseRevision != previous?.revision || seed.baseObservedAt != previous?.observedAt ||
+                            seed.header.originId != originId || seed.header.rootId != rootId
+                        ) throw TraversalChanged("Catalog assembly no longer matches the enrolled root or base revision")
+                        seed.evidence.checkedRoot(resolveRoot)
+                        assembleCatalog(pendingFiles, seed, enumeration, work)
+                    }
                     val resumed = if (limits == null) null else resumePublication(
                         originId, rootId, previous, current, pendingFiles, work, resolveRoot, enumeration,
                     )
@@ -400,36 +493,32 @@ fun observeRoot(
                     ).let { result ->
                         freshTraversal = !result.resumedTraversal
                         when {
-                            result.observation == previous && freshTraversal -> result.evidence.validate(resolveRoot, work)
-                            limits == null -> replaceObservationFile(current, beforePublish = {
+                            result.unchanged && freshTraversal -> {
                                 result.evidence.validate(resolveRoot, work)
-                            }) { file -> writePublicationFile(file, RootObservation.serializer(), result.observation, work) }
+                                requireNotNull(previous)
+                            }
+                            enumeration == null -> {
+                                replaceObservationFile(current, beforePublish = {
+                                    result.evidence.validate(resolveRoot, work)
+                                }) { file -> writePublicationFile(file, RootObservation.serializer(), result.observation, work) }
+                                result.observation
+                            }
                             else -> {
                                 pendingFiles.discard()
-                                replaceObservationFile(pendingFiles.observation) { file ->
-                                    writePublicationFile(file, RootObservation.serializer(), result.observation, work)
+                                val seed = AssemblySeed(
+                                    previous?.revision, previous?.observedAt, result.observation.copy(files = emptyList()),
+                                    result.fileCount, result.unchanged, result.evidence,
+                                )
+                                replaceObservationFile(pendingFiles.assembly) { file ->
+                                    writePublicationFile(file, AssemblySeed.serializer(), seed, work)
                                 }
-                                replaceObservationFile(pendingFiles.fileIndex) { file ->
-                                    writePublicationIndex(file, result.observation.files, work)
-                                }
-                                replaceObservationFile(pendingFiles.marker) { file ->
-                                    val pending = PendingPublication(
-                                        previous?.revision, previous?.observedAt, stagedIdentity(pendingFiles.observation),
-                                        result.evidence, stagedIdentity(pendingFiles.fileIndex), result.observation.files.size,
-                                        result.observation == previous,
-                                    )
-                                    writePublicationFile(file, PendingPublication.serializer(), pending, work)
-                                }
-                                if (freshTraversal) {
-                                    result.evidence.validate(resolveRoot, work)
-                                    Files.move(pendingFiles.observation, current, ATOMIC_MOVE, REPLACE_EXISTING)
-                                } else {
-                                    resumePublication(originId, rootId, previous, current, pendingFiles, work, resolveRoot, enumeration)
-                                        ?: throw TraversalChanged("Resumed traversal no longer matches the observed tree")
-                                }
+                                assembleCatalog(pendingFiles, seed, enumeration, work)
+                                resumePublication(
+                                    originId, rootId, previous, current, pendingFiles, work, resolveRoot, enumeration,
+                                    filesFresh = freshTraversal,
+                                ) ?: throw TraversalChanged("Resumed traversal no longer matches the observed tree")
                             }
                         }
-                        result.observation
                     }
                     runCatching { pendingFiles.discard() }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
@@ -439,7 +528,7 @@ fun observeRoot(
                     observation
                 } catch (failure: Exception) {
                     try {
-                        if (failure is TraversalChanged || failure is NoSuchFileException) {
+                        if (failure is TraversalChanged || failure is NoSuchFileException || failure is SerializationException) {
                             pendingFiles.discard()
                             enumeration?.resetTraversal()
                         }
@@ -462,11 +551,13 @@ private data class CollectedObservation(
     val observation: RootObservation,
     val evidence: PublicationEvidence,
     val resumedTraversal: Boolean,
+    val fileCount: Int,
+    val unchanged: Boolean,
 )
 
 private fun resumePublication(
     originId: String, rootId: String, previous: RootObservation?, current: Path, files: PublicationFiles,
-    work: ObservationWork, resolveRoot: () -> Path, enumeration: EnumerationCheckpoint?,
+    work: ObservationWork, resolveRoot: () -> Path, enumeration: EnumerationCheckpoint?, filesFresh: Boolean = false,
 ): RootObservation? {
     if (Files.notExists(files.marker, NOFOLLOW_LINKS)) return null
     val candidate = try {
@@ -476,7 +567,7 @@ private fun resumePublication(
             pending.stagedIdentity != stagedIdentity(files.observation)
         ) throw IOException("Pending observation no longer matches its base or staged file")
         val root = pending.evidence.checkedRoot(resolveRoot)
-        validatePendingFiles(pending, files, root, work)
+        if (!filesFresh) validatePendingFiles(pending, files, root, work)
         val observation = readPublicationFile(files.observation, RootObservation.serializer(), work)
         val expectedRevision = if (pending.unchanged) previous?.revision else Math.addExact(previous?.revision ?: 0L, 1L)
         if (observation.originId != originId || observation.rootId != rootId ||
@@ -520,7 +611,7 @@ private fun collectObservation(
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
     enumeration?.bindRoot(rootIdentity)
-    val base = "$originId/$rootId/${previous?.revision}/${previous?.observedAt}"
+    val base = "v2/$originId/$rootId/${previous?.revision}/${previous?.observedAt}"
     val epoch = enumeration?.beginTraversal(base, started.toString())
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles = previous?.files.orEmpty().associateBy(ObservedFile::relativePath)
@@ -593,7 +684,7 @@ private fun collectObservation(
                 if (enumeration == null) checkpoint.record(observed)
                 else enumeration.record(observed)
             }
-            if (enumeration == null) files += observed else enumeration.stage(observed)
+            if (enumeration == null) files += observed else enumeration.stage(observed, previousFiles[path])
             return FileVisitResult.CONTINUE
         }
     }
@@ -613,14 +704,19 @@ private fun collectObservation(
     val evidence = PublicationEvidence(root.toString(), device.toString(), rootAttributes.fileKey().toString(), completeDirectories)
 
     work.check()
-    val orderedFiles = (enumeration?.stagedFiles(work::check) ?: files).sortedBy(ObservedFile::relativePath)
+    val orderedFiles = if (enumeration == null) files.sortedBy(ObservedFile::relativePath) else emptyList()
+    val fileCount = enumeration?.stagedFileCount() ?: orderedFiles.size
+    val unchanged = previous != null && if (enumeration == null) previous.files == orderedFiles
+        else previous.files.size == fileCount && !enumeration.stagedFilesDiffer()
     // observedAt belongs to the immutable revision exchanged by CHOAM.
     // A successful unchanged scan advances the separate local freshness marker.
-    val observation = if (previous != null && previous.files == orderedFiles) previous else RootObservation(
+    val observation = if (unchanged) requireNotNull(previous) else RootObservation(
         originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), epoch?.started ?: started.toString(),
         orderedFiles,
     )
-    return CollectedObservation(observation, evidence, resumedTraversal = epoch?.resumed == true)
+    return CollectedObservation(
+        observation, evidence, resumedTraversal = epoch?.resumed == true, fileCount = fileCount, unchanged = unchanged,
+    )
 }
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024

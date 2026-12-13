@@ -56,6 +56,11 @@ root or changed directory and ignore evidence invalidates saved progress.
 If a listing exceeds cache capacity, that directory still uses a streaming
 walk. Completed child subtrees remain reusable.
 
+After traversal, Sietch assembles the candidate from ordered database pages.
+It checkpoints how much of the observation and validation index is durable,
+then truncates any uncommitted suffix on restart. The published JSON format
+and content revision rules remain the same.
+
 File byte-verification times describe when those bytes were hashed. In-place
 edits can occur after metadata checks, so transfer cleanup still requires
 independent current byte verification. Final directory and ignore checks and

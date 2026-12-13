@@ -45,7 +45,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     listing_offset INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0
                 )
             """.trimIndent())
-            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_files (path TEXT PRIMARY KEY, observation TEXT NOT NULL)")
+            it.executeUpdate("DROP TABLE IF EXISTS traversal_files")
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_output (
+                    sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
+                )
+            """.trimIndent())
+            it.executeUpdate("CREATE INDEX IF NOT EXISTS traversal_output_differs ON traversal_output(differs)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
         }
         connection.autoCommit = false
@@ -77,7 +83,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 it.executeUpdate("DELETE FROM large_listings")
                 it.executeUpdate("DELETE FROM used_listings")
                 it.executeUpdate("DELETE FROM traversal_directories")
-                it.executeUpdate("DELETE FROM traversal_files")
+                it.executeUpdate("DELETE FROM traversal_output")
                 it.executeUpdate("DELETE FROM traversal_epoch")
             }
             connection.prepareStatement("""
@@ -164,13 +170,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private val stageFile = connection.prepareStatement("""
-        INSERT INTO traversal_files(path, observation) VALUES (?, ?)
-        ON CONFLICT(path) DO UPDATE SET observation=excluded.observation
+        INSERT INTO traversal_output(sort_key, observation, differs) VALUES (?, ?, ?)
+        ON CONFLICT(sort_key) DO UPDATE SET observation=excluded.observation, differs=excluded.differs
     """.trimIndent())
 
-    fun stage(file: ObservedFile) {
-        stageFile.setString(1, file.relativePath)
+    fun stage(file: ObservedFile, previous: ObservedFile?) {
+        stageFile.setBytes(1, file.relativePath.toByteArray(Charsets.UTF_16BE))
         stageFile.setString(2, Json.encodeToString(ObservedFile.serializer(), file))
+        stageFile.setBoolean(3, file != previous)
         stageFile.executeUpdate()
         if (++pending >= 256) flush()
     }
@@ -188,22 +195,37 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             }
         }
 
-    fun stagedFiles(check: () -> Unit): List<ObservedFile> =
+    fun stagedFileCount(): Int =
         connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT observation FROM traversal_files ORDER BY path").use { rows ->
+            statement.executeQuery("SELECT count(*) FROM traversal_output").use { rows ->
+                rows.next()
+                rows.getLong(1).also { if (it !in 0L..Int.MAX_VALUE.toLong()) throw IOException("Catalog row count exceeds supported range") }.toInt()
+            }
+        }
+
+    fun stagedFilesDiffer(): Boolean =
+        connection.createStatement().use { statement ->
+            statement.executeQuery("SELECT 1 FROM traversal_output WHERE differs=1 LIMIT 1").use { it.next() }
+        }
+
+    fun stagedFilePage(after: String?): List<ObservedFile> {
+        val filter = if (after == null) "" else "WHERE sort_key>?"
+        return connection.prepareStatement("SELECT observation FROM traversal_output $filter ORDER BY sort_key LIMIT 128").use { statement ->
+            if (after != null) statement.setBytes(1, after.toByteArray(Charsets.UTF_16BE))
+            statement.executeQuery().use { rows ->
                 buildList {
                     while (rows.next()) {
-                        check()
                         add(Json.decodeFromString<ObservedFile>(rows.getString(1)))
                     }
                 }
             }
         }
+    }
 
     fun resetTraversal() {
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM traversal_directories")
-            it.executeUpdate("DELETE FROM traversal_files")
+            it.executeUpdate("DELETE FROM traversal_output")
             it.executeUpdate("DELETE FROM traversal_epoch")
         }
         pending++
