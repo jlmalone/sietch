@@ -120,6 +120,7 @@ private class ObservationWork(private val limits: ObservationLimits?) {
     private val started = System.nanoTime()
     private var directories = 0L
     private var entries = 0L
+    private var newEntries = 0L
     private var bytesHashed = 0L
 
     fun check() {
@@ -129,9 +130,12 @@ private class ObservationWork(private val limits: ObservationLimits?) {
         }
     }
 
-    fun entry(directory: Boolean) {
+    fun entry(directory: Boolean, charge: Boolean = true) {
         check()
-        if (limits != null && entries >= limits.entries) throw IOException("Scan entry budget exhausted")
+        if (charge) {
+            if (limits != null && newEntries >= limits.entries) throw IOException("Scan entry budget exhausted")
+            newEntries++
+        }
         entries++
         if (directory) directories++
     }
@@ -167,28 +171,33 @@ fun observeRoot(
             val current = state.resolve("observation.json")
             val checkpointPath = state.resolve("verified-checkpoint.json")
             val checkpoint = ObservationCheckpoint(checkpointPath)
-            try {
-                val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null
-                    else Json.decodeFromString<RootObservation>(Files.readString(current))
-                require(previous == null || previous.originId == originId && previous.rootId == rootId)
-                val observation = collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint)
-                if (observation != previous) {
-                    replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
-                }
-                replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
-                runCatching { Files.deleteIfExists(checkpointPath) }
-                runCatching { checkpoint.discardPartial() }
-                observation
-            } catch (failure: Exception) {
+            val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
+            enumeration.use {
                 try {
-                    checkpoint.flush()
-                    replaceObservation(state.resolve("scan-failed"), Instant.now().toString())
-                } catch (recordFailure: Exception) {
-                    failure.addSuppressed(recordFailure)
+                    val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null
+                        else Json.decodeFromString<RootObservation>(Files.readString(current))
+                    require(previous == null || previous.originId == originId && previous.rootId == rootId)
+                    val observation = collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration)
+                    if (observation != previous) {
+                        replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
+                    }
+                    replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
+                    runCatching { enumeration?.clear() }
+                    runCatching { Files.deleteIfExists(checkpointPath) }
+                    runCatching { checkpoint.discardPartial() }
+                    observation
+                } catch (failure: Exception) {
+                    try {
+                        checkpoint.flush()
+                        enumeration?.flush()
+                        replaceObservation(state.resolve("scan-failed"), Instant.now().toString())
+                    } catch (recordFailure: Exception) {
+                        failure.addSuppressed(recordFailure)
+                    }
+                    throw failure
+                } finally {
+                    onMetrics(work.metrics())
                 }
-                throw failure
-            } finally {
-                onMetrics(work.metrics())
             }
         }
     }
@@ -201,6 +210,7 @@ private fun collectObservation(
     resolveRoot: () -> Path,
     work: ObservationWork,
     checkpoint: ObservationCheckpoint,
+    enumeration: EnumerationCheckpoint?,
     nativeWalk: Boolean = false,
 ): RootObservation {
     val started = Instant.now()
@@ -214,9 +224,14 @@ private fun collectObservation(
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
     val directories = mutableMapOf<Path, String>()
 
+    fun visit(path: Path, attributes: BasicFileAttributes, directory: Boolean) {
+        if (enumeration == null) work.entry(directory)
+        else enumeration.visit(root.relativize(path).toString(), attributes) { charge -> work.entry(directory, charge) }
+    }
+
     val visitor = object : SimpleFileVisitor<Path>() {
         override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-            work.entry(directory = true)
+            visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
             if (Files.getAttribute(dir, "unix:dev", NOFOLLOW_LINKS) != device)
                 throw IOException("Nested mount prevents complete enumeration")
@@ -241,7 +256,7 @@ private fun collectObservation(
         }
 
         override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-            work.entry(directory = false)
+            visit(file, attrs, directory = false)
             val relative = root.relativize(file)
             if (!attrs.isRegularFile || file.fileName.toString() == ".sietchignore" ||
                 rules.isIgnored(relative) || Files.getAttribute(file, "unix:dev", NOFOLLOW_LINKS) != device
@@ -251,12 +266,16 @@ private fun collectObservation(
             val (fingerprint, size) = changeIndicators(file)
             val cached = sequenceOf(previousFiles[path], checkpoint.find(path)).filterNotNull()
                 .firstOrNull { it.fingerprint == fingerprint && it.size == size }
+                ?: enumeration?.observed(path)?.takeIf { it.fingerprint == fingerprint && it.size == size }
             val observed = cached ?: ObservedFile(
                 path, hashObservedFile(file, path, fingerprint, size, work, checkpoint),
                 size, fingerprint, Instant.now().toString(),
             )
             if (changeIndicators(file) != (fingerprint to size)) throw IOException("File changed during scan")
-            if (cached == null) checkpoint.record(observed)
+            if (cached == null) {
+                if (enumeration == null) checkpoint.record(observed)
+                else enumeration.record(observed)
+            }
             files += observed
             return FileVisitResult.CONTINUE
         }
@@ -267,7 +286,7 @@ private fun collectObservation(
         if (nativeWalk || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
             throw failure
         // macOS NTFS can reject Java's directory stream while native find can enumerate it.
-        return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, nativeWalk = true)
+        return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration, nativeWalk = true)
     }
 
     for ((directory, indicators) in directories) {
