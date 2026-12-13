@@ -101,6 +101,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_repair (id INTEGER PRIMARY KEY, path TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_repair_rewind (id INTEGER PRIMARY KEY, next_path TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS published_mount_scope (id INTEGER PRIMARY KEY, scope TEXT NOT NULL)")
             it.executeUpdate("CREATE TABLE IF NOT EXISTS published_scan_cache_cleanup (id INTEGER PRIMARY KEY)")
         }
@@ -568,6 +569,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         connection.createStatement().use {
             it.executeUpdate("DELETE FROM traversal_epoch")
             it.executeUpdate("DELETE FROM traversal_repair")
+            it.executeUpdate("DELETE FROM traversal_repair_rewind")
             it.executeUpdate("DELETE FROM traversal_priority_capture")
         }
         pending++
@@ -603,7 +605,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     it.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
                     it.executeUpdate()
                     deleteListing(path, "observed_files")
-                    rewindAncestors(path) {}
+                    rewindAncestors(path.substringBeforeLast('/', "")) {}
                 }
             }
         }
@@ -611,14 +613,37 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private fun repairSubtrees(check: () -> Unit) {
+        val listingTables = listOf("native_listings", "large_listings", "large_listing_pages")
         while (true) {
             check()
-            val (id, path) = connection.createStatement().use {
-                it.executeQuery("SELECT id, path FROM traversal_repair ORDER BY id LIMIT 1").use { rows ->
-                    if (rows.next()) rows.getLong(1) to rows.getString(2) else return
+            val (id, path, savedAncestor) = connection.createStatement().use {
+                it.executeQuery("""
+                    SELECT repair.id, repair.path, rewind.next_path
+                    FROM traversal_repair repair LEFT JOIN traversal_repair_rewind rewind ON rewind.id=repair.id
+                    ORDER BY repair.id LIMIT 1
+                """.trimIndent()).use { rows ->
+                    if (rows.next()) Triple(rows.getLong(1), rows.getString(2), rows.getString(3)) else return
                 }
             }
-            repairSubtree(path, check)
+            connection.prepareStatement("INSERT OR REPLACE INTO traversal_repair_rewind VALUES (?,?)").use { save ->
+                fun checkpoint(ancestor: String) {
+                    save.setLong(1, id)
+                    save.setString(2, ancestor)
+                    save.executeUpdate()
+                    connection.commit()
+                    pending = 0
+                }
+                val firstAncestor = savedAncestor ?: path.substringBeforeLast('/', "").also { ancestor ->
+                    repairSubtree(path, listingTables, check)
+                    checkpoint(ancestor)
+                }
+                listingBytes = null
+                rewindAncestors(firstAncestor, listingTables, ::checkpoint, check)
+            }
+            connection.prepareStatement("DELETE FROM traversal_repair_rewind WHERE id=?").use {
+                it.setLong(1, id)
+                it.executeUpdate()
+            }
             connection.prepareStatement("DELETE FROM traversal_repair WHERE id=?").use {
                 it.setLong(1, id)
                 it.executeUpdate()
@@ -628,7 +653,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
-    private fun repairSubtree(path: String, check: () -> Unit) {
+    private fun repairSubtree(path: String, listingTables: List<String>, check: () -> Unit) {
         listingBytes = null
         for (spool in completedSpools()) {
             if (path.isEmpty() || spool.path.isEmpty() || spool.path == path ||
@@ -638,7 +663,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 discardCompletedSpool(spool.path)
             }
         }
-        val listingTables = listOf("native_listings", "large_listings", "large_listing_pages")
         for (table in traversalTables() + listingTables) {
             // Streaming preference is a retry decision, independent of the
             // listing evidence this repair invalidates.
@@ -666,11 +690,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 } while (deleted > 0)
             }
         }
-        rewindAncestors(path, listingTables, check)
     }
 
-    private fun rewindAncestors(path: String, listingTables: List<String> = emptyList(), check: () -> Unit) {
-        var ancestor = path.substringBeforeLast('/', "")
+    private fun rewindAncestors(
+        firstAncestor: String, listingTables: List<String> = emptyList(),
+        checkpoint: (String) -> Unit = {}, check: () -> Unit,
+    ) {
+        var ancestor = firstAncestor
         connection.prepareStatement("UPDATE traversal_directories SET complete=0, listing_offset=0 WHERE path=?").use { rewind ->
             do {
                 check()
@@ -683,6 +709,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 for (table in listingTables) deleteListing(ancestor, table)
                 if (ancestor.isEmpty()) break
                 ancestor = ancestor.substringBeforeLast('/', "")
+                checkpoint(ancestor)
             } while (true)
         }
     }
