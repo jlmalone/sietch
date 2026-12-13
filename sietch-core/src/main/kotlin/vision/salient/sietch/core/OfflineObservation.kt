@@ -1602,10 +1602,13 @@ private fun walkListed(
                     throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
                 // Close the descriptor before descending into children. Read
-                // a bounded batch so large directories need fewer reopens.
+                // ahead only while there is time left to process the pages.
+                val prefetchStarted = System.nanoTime()
+                val prefetchNanos = work.remainingScanNanos() / 8
                 buildList {
                     var next = cursor?.next ?: 0L
                     for (index in 0 until 8) {
+                        if (index > 0 && System.nanoTime() - prefetchStarted >= prefetchNanos) break
                         work.check()
                         if (backend.usesTerminalCursor && next == Long.MAX_VALUE) break
                         val page = reader.read(next) ?: break
@@ -1616,6 +1619,7 @@ private fun walkListed(
             }
             if (pages.isEmpty()) return true
             for ((position, names) in pages) {
+                work.check()
                 for (name in names) walkChild(path.resolve(name), uncached = true)
                 checkDirectory()
                 state.advanceNativePosition(relative, position)
