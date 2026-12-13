@@ -1922,15 +1922,15 @@ private fun walkListed(
         }
     }
     fun visitListing(input: InputStream, persisted: Boolean, offset: Long = 0) {
-        visitListingRecords(input, work, offset) { record, end ->
-            val child = checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
+        visitListingRecords(input, work, offset) { record, start, end, nextOffset ->
+            val child = checkedListedChild(path, record.decodeToString(start, end, throwOnInvalidSequence = true))
             walkChild(child, uncached = !persisted)
-            if (persisted) enumeration?.advanceDirectory(relative, end)
+            if (persisted) enumeration?.advanceDirectory(relative, nextOffset)
         }
     }
     fun visitStreamedListing(
         state: EnumerationCheckpoint, nativeNames: Boolean,
-        read: ((ByteArray, Int, () -> Path) -> Unit) -> Unit,
+        read: ((ByteArray, Int, Int, () -> Path) -> Unit) -> Unit,
     ) {
         val saved = state.listingPrefix(relative, nativeNames)
         val replayEntries = saved?.entries ?: 0L
@@ -1946,10 +1946,10 @@ private fun walkListed(
         }
         try {
             checkDirectory()
-            read { record, nameStart, child ->
+            read { record, nameStart, nameEnd, child ->
                 work.check()
                 if (entries >= replayEntries) walkChild(child(), uncached = true)
-                digest.update(record, nameStart, record.size - nameStart)
+                digest.update(record, nameStart, nameEnd - nameStart)
                 digest.update(0.toByte())
                 entries++
                 if (entries == replayEntries && !digestPrefix().contentEquals(requireNotNull(saved).digest)) {
@@ -2070,13 +2070,13 @@ private fun walkListed(
             ).apply { initCause(failure) }
         }
     }
-    fun replayBufferedNames(input: InputStream, accept: (ByteArray, Int, () -> Path) -> Unit) {
-        visitListingRecords(input, work, offset = 0) { record, _ ->
-            if (record.size <= 2 || record[0] != '.'.code.toByte() || record[1] != '/'.code.toByte()) {
+    fun replayBufferedNames(input: InputStream, accept: (ByteArray, Int, Int, () -> Path) -> Unit) {
+        visitListingRecords(input, work, offset = 0) { record, start, end, _ ->
+            if (end - start <= 2 || record[start] != '.'.code.toByte() || record[start + 1] != '/'.code.toByte()) {
                 throw IOException("Directory entry escaped its parent")
             }
-            accept(record, 2) {
-                checkedListedChild(path, record.decodeToString(throwOnInvalidSequence = true))
+            accept(record, start + 2, end) {
+                checkedListedChild(path, record.decodeToString(start, end, throwOnInvalidSequence = true))
             }
         }
     }
@@ -2101,6 +2101,10 @@ private fun walkListed(
         if (path.resolve(name) != child) throw IOException("Directory entry cannot be represented as UTF-8")
         return name.encodeToByteArray()
     }
+    fun visitPortableName(child: Path, accept: (ByteArray, Int, Int, () -> Path) -> Unit) {
+        val name = portableName(child)
+        accept(name, 0, name.size) { child }
+    }
 
     fun visitPortableOverflow(input: InputStream, first: Path, children: Iterator<Path>) {
         if (enumeration == null) {
@@ -2115,8 +2119,8 @@ private fun walkListed(
         enumeration.rememberStreamingListing(relative)
         visitStreamedListing(enumeration, nativeNames = false) { accept ->
             replayBufferedNames(input, accept)
-            accept(portableName(first), 0) { first }
-            for (child in children) accept(portableName(child), 0) { child }
+            visitPortableName(first, accept)
+            for (child in children) visitPortableName(child, accept)
         }
     }
     val cached = enumeration?.listing(relative, identity)
@@ -2189,7 +2193,7 @@ private fun walkListed(
             visitStreamedListing(enumeration, nativeNames = false) { accept ->
                 Files.newDirectoryStream(path).use { stream ->
                     for (child in stream) {
-                        accept(portableName(child), 0) { child }
+                        visitPortableName(child, accept)
                     }
                 }
             }
@@ -2431,8 +2435,9 @@ private fun checkedListedChild(parent: Path, name: String): Path {
     return child
 }
 
+// The visitor consumes the byte range synchronously before the buffer is reused.
 private fun visitListingRecords(input: InputStream, work: ObservationWork,
-                                offset: Long, visit: (ByteArray, Long) -> Unit) {
+                                offset: Long, visit: (ByteArray, Int, Int, Long) -> Unit) {
     if (offset < 0) throw TraversalChanged("Invalid directory listing cursor")
     if (offset > 0) {
         try {
@@ -2452,10 +2457,16 @@ private fun visitListingRecords(input: InputStream, work: ObservationWork,
         var start = 0
         for (index in 0 until count) {
             if (buffer[index] != 0.toByte()) continue
-            appendListingNameBytes(name, buffer, start, index - start)
             work.check()
-            visit(name.toByteArray(), position + index + 1)
-            name.reset()
+            val nextOffset = position + index + 1
+            if (name.size() == 0) {
+                visit(buffer, start, index, nextOffset)
+            } else {
+                appendListingNameBytes(name, buffer, start, index - start)
+                val record = name.toByteArray()
+                visit(record, 0, record.size, nextOffset)
+                name.reset()
+            }
             start = index + 1
         }
         appendListingNameBytes(name, buffer, start, count - start)
