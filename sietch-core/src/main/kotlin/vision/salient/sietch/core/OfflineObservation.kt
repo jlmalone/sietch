@@ -1390,7 +1390,8 @@ private fun collectObservation(
     }
     val requiresMountScope = work.requireVerityFiles || os == "Linux" && filesystem in setOf("exfat", "f2fs", "tmpfs", "xfs") ||
         readOnlyLinuxPaging && store?.isReadOnly == true
-    val detectedScope = if (requiresMountScope || os == "Linux" && filesystem in setOf("btrfs", "zfs")) {
+    val optionalMountScope = os == "Linux" && filesystem in setOf("ext4", "btrfs")
+    val detectedScope = if (requiresMountScope || optionalMountScope || os == "Linux" && filesystem == "zfs") {
         linuxMountScope(root)
     } else null
     val zfsSnapshot = if (filesystem == "zfs" && detectedScope != null) mountedZfsSnapshot(root, detectedScope, work) else null
@@ -1400,7 +1401,7 @@ private fun collectObservation(
     val btrfsSnapshot = if (filesystem == "btrfs" && detectedScope != null && store?.isReadOnly == true) {
         mountedBtrfsSnapshot(root, detectedScope, work)?.identity
     } else null
-    val mountScope = detectedScope.takeIf { requiresMountScope || zfsSnapshot != null || btrfsSnapshot != null }
+    val mountScope = detectedScope.takeIf { requiresMountScope || optionalMountScope || zfsSnapshot != null }
     if (work.requireVerityFiles && mountScope == null) throw IOException("Sealed file validation requires a unique Linux mount ID")
     val hashCacheScope = mountScope?.let { scopedHashIdentity(it, work.requireVerityFiles) }
         ?: darwinMount?.let { "darwin-$filesystem/$it" }
