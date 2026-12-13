@@ -144,10 +144,35 @@ private val linuxStatx by lazy {
     }
 }
 
+private val linuxStatxBuffer = ThreadLocal<Memory>()
+
+internal fun <T> withLinuxStatxBatch(read: () -> T): T {
+    if (System.getProperty("os.name") != "Linux" || linuxStatxBuffer.get() != null) return read()
+    return Memory(256).use { buffer ->
+        linuxStatxBuffer.set(buffer)
+        try {
+            read()
+        } finally {
+            linuxStatxBuffer.remove()
+        }
+    }
+}
+
+private inline fun <T> readLinuxStatxBuffer(read: (Memory) -> T): T {
+    val existing = linuxStatxBuffer.get()
+    if (existing != null) {
+        existing.clear()
+        return read(existing)
+    }
+    return Memory(256).use { buffer ->
+        buffer.clear()
+        read(buffer)
+    }
+}
+
 private fun linuxStatxMountId(path: Path, requestedId: Int): Long? {
     val statx = linuxStatx ?: return null
-    return Memory(256).use { stat ->
-        stat.clear()
+    return readLinuxStatxBuffer { stat ->
         // AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_MNT_ID or STATX_MNT_ID_UNIQUE.
         if (statx.invokeInt(arrayOf(-100, path.toString(), 0x100, requestedId, stat)) != 0 ||
             stat.getInt(0) and requestedId == 0
@@ -171,8 +196,7 @@ private fun linuxScopedMetadata(
     // STATX_TYPE | STATX_MTIME | STATX_CTIME | STATX_INO | STATX_SIZE | STATX_MNT_ID_UNIQUE.
     val requested = 0x43c1
     val expectedType = if (directory) 0x4000 else 0x8000
-    return Memory(256).use { stat ->
-        stat.clear()
+    return readLinuxStatxBuffer { stat ->
         if (statx.invokeInt(arrayOf(descriptor, path, flags, requested, stat)) != 0) {
             if (reportPathErrors) {
                 when (Native.getLastError()) {

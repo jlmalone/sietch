@@ -296,7 +296,9 @@ private fun validateBatch(
     val workerCount = minOf(parallelism, count)
     repeat(workerCount) { worker ->
         completed.submit(Callable {
-            for (index in worker until count step workerCount) validate(index)
+            withLinuxStatxBatch {
+                for (index in worker until count step workerCount) validate(index)
+            }
         })
     }
     repeat(workerCount) {
@@ -1667,7 +1669,9 @@ private fun collectObservation(
     }
     try {
         if (useNative || enumeration != null) {
-            walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, pageBackend, mountScope)
+            withLinuxStatxBatch {
+                walkListed(root, root, visitor, work, enumeration, directories, useNative, epoch?.resumed == true, pageBackend, mountScope)
+            }
         } else Files.walkFileTree(root, visitor)
     } catch (failure: FileSystemException) {
         if (useNative || !System.getProperty("os.name").startsWith("Mac") || failure.reason != "Invalid argument")
