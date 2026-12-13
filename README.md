@@ -126,11 +126,12 @@ falls back to portable enumeration. Final validation on a writable
 tmpfs root still has to fit in one cycle.
 [Linux tmpfs directory offsets](https://github.com/torvalds/linux/commit/a2e459555c5f9da3e619b7e47a63f98574dc75f1)
 
-Read-only Linux ext2, FAT and NTFS3 mounts with unique mount IDs can also resume
+Read-only Linux ext2, FAT, HFS+ and NTFS3 mounts with unique mount IDs can also resume
 native directory paging. Writable mounts of those filesystems use portable
 enumeration. These cursors resume the listing. Final live validation still
 has to complete in one cycle.
 [Linux ext2 directory iteration](https://github.com/torvalds/linux/blob/master/fs/ext2/dir.c)
+[Linux HFS+ directory iteration](https://github.com/torvalds/linux/blob/master/fs/hfsplus/dir.c)
 
 Resuming Btrfs snapshot validation requires a unique mount ID and boot
 identity. A remount or reboot requires fresh validation of the snapshot.
