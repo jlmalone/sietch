@@ -206,9 +206,10 @@ fun observeRoot(
                     }
                     work.check()
                     require(previous == null || previous.originId == originId && previous.rootId == rootId)
-                    val observation = collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration)
+                    val (observation, validatePublication) =
+                        collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration)
                     if (observation != previous) {
-                        replaceObservationFile(current, beforePublish = work::check) { stage ->
+                        replaceObservationFile(current, beforePublish = validatePublication) { stage ->
                             Files.newOutputStream(stage).use { file ->
                                 val checked = object : FilterOutputStream(file) {
                                     override fun write(value: Int) {
@@ -226,7 +227,7 @@ fun observeRoot(
                                 }
                             }
                         }
-                    }
+                    } else validatePublication()
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
                     runCatching { enumeration?.clear() }
                     runCatching { Files.deleteIfExists(checkpointPath) }
@@ -249,6 +250,11 @@ fun observeRoot(
     }
 }
 
+private data class CollectedObservation(
+    val observation: RootObservation,
+    val validatePublication: () -> Unit,
+)
+
 private fun collectObservation(
     originId: String,
     rootId: String,
@@ -258,7 +264,7 @@ private fun collectObservation(
     checkpoint: ObservationCheckpoint,
     enumeration: EnumerationCheckpoint?,
     nativeWalk: Boolean = false,
-): RootObservation {
+): CollectedObservation {
     val started = Instant.now()
     val root = resolveRoot()
     val rootAttributes = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -344,27 +350,31 @@ private fun collectObservation(
         return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration, nativeWalk = true)
     }
 
-    for ((directory, indicators) in directories) {
+    val validatePublication = {
+        for ((directory, indicators) in directories) {
+            work.check()
+            if (changeIndicators(directory).first != indicators) throw IOException("Directory changed during scan")
+        }
+        for ((ignoreFile, indicators) in ignoreObservations) {
+            work.check()
+            if (ignoreIndicators(ignoreFile) != indicators) throw IOException("Ignore rules changed during scan")
+        }
+        if (resolveRoot() != root ||
+            Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootAttributes.fileKey() ||
+            Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS) != device
+        ) throw IOException("Root identity changed during scan")
         work.check()
-        if (changeIndicators(directory).first != indicators) throw IOException("Directory changed during scan")
     }
-    for ((ignoreFile, indicators) in ignoreObservations) {
-        work.check()
-        if (ignoreIndicators(ignoreFile) != indicators) throw IOException("Ignore rules changed during scan")
-    }
-    if (resolveRoot() != root ||
-        Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootAttributes.fileKey()
-    ) throw IOException("Root identity changed during scan")
 
     work.check()
     val orderedFiles = files.sortedBy(ObservedFile::relativePath)
     // observedAt belongs to the immutable revision exchanged by CHOAM.
     // A successful unchanged scan advances the separate local freshness marker.
-    if (previous != null && previous.files == orderedFiles) return previous
-    return RootObservation(
+    val observation = if (previous != null && previous.files == orderedFiles) previous else RootObservation(
         originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), started.toString(),
         orderedFiles,
     )
+    return CollectedObservation(observation, validatePublication)
 }
 
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
