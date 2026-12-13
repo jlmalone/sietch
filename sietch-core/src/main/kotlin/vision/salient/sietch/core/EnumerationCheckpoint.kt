@@ -70,6 +70,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS published_mount_scope (id INTEGER PRIMARY KEY, scope TEXT NOT NULL)")
         }
         connection.autoCommit = false
         connection.prepareStatement("SELECT identity FROM visited_entries WHERE path = ?")
@@ -101,6 +102,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     private fun outputTable(slot: Int) = if (slot == 0) "traversal_output" else "traversal_output_b"
 
     fun hasPublishedRows(identity: String?): Boolean = identity != null && identity == publishedSlot?.second
+
+    fun publishedMountMatches(identity: String?, scope: String): Boolean = hasPublishedRows(identity) &&
+        connection.prepareStatement("SELECT 1 FROM published_mount_scope WHERE id=1 AND scope=?").use {
+            it.setString(1, scope)
+            it.executeQuery().use { rows -> rows.next() }
+        }
 
     fun publishedRow(path: String): ObservedFile? = publishedLookup?.let { statement ->
         statement.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
@@ -632,7 +639,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending = 0
     }
 
-    fun finishScan(publishedIdentity: String, pruneListings: Boolean = true) {
+    fun finishScan(publishedIdentity: String, pruneListings: Boolean = true, mountScope: String? = null) {
         // Keep only used, complete listings. Future walks still validate each
         // cached directory identity and visit all listed children.
         connection.createStatement().use {
@@ -644,6 +651,13 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 it.executeUpdate("DELETE FROM large_listings WHERE path NOT IN (SELECT path FROM used_listings)")
             }
             it.executeUpdate("DELETE FROM used_listings")
+            it.executeUpdate("DELETE FROM published_mount_scope")
+        }
+        if (mountScope != null) {
+            connection.prepareStatement("INSERT INTO published_mount_scope(id, scope) VALUES (1, ?)").use {
+                it.setString(1, mountScope)
+                it.executeUpdate()
+            }
         }
         connection.prepareStatement("""
             INSERT INTO published_output_slot(id, slot, identity) VALUES (1, ?, ?)

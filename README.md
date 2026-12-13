@@ -86,6 +86,12 @@ uses the portable reader on the next scan. Writable volumes still require
 the final directory evidence pass in one cycle.
 [Linux getdents64](https://man7.org/linux/man-pages/man2/getdents.2.html)
 
+Linux exFAT roots can use native listing checkpoints when the kernel provides
+a unique mount ID. Sietch binds pending work and reusable hashes to that mount
+and boot. After a remount, it starts a new traversal and rehashes files before
+reusing their results.
+[Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
+
 Linux can checkpoint final validation on Btrfs snapshot roots mounted read-only
 without nested mounts. The kernel must identify a read-only snapshot with a
 stable UUID, tree ID and generation before earlier validation pages can be reused.

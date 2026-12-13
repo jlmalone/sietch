@@ -226,6 +226,7 @@ private data class PublicationEvidence(
     val directoryEpoch: String? = null,
     val apfsSnapshot: String? = null,
     val btrfsSnapshot: String? = null,
+    val mountScope: String? = null,
 ) {
     val snapshotIdentity: String? get() = apfsSnapshot ?: btrfsSnapshot
 
@@ -246,6 +247,9 @@ private data class PublicationEvidence(
             Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()?.toString() != rootFileKey ||
             Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS).toString() != device
         ) throw TraversalChanged("Root identity changed during scan")
+        if (mountScope != null && linuxMountScope(root) != mountScope) {
+            throw TraversalChanged("Removable filesystem was remounted during scan")
+        }
         return root
     }
 
@@ -273,6 +277,9 @@ private data class PublicationEvidence(
         fun validateDirectory(directory: PublicationDirectory) {
             work.check()
             val path = publicationPath(root, directory.path)
+            if (mountScope != null && uniqueLinuxMountId(path)?.toString() != mountScope.substringAfterLast('/')) {
+                throw TraversalChanged("Directory moved outside the enrolled mount")
+            }
             if (changeIndicators(path).fingerprint != directory.fingerprint) throw TraversalChanged("Directory changed during scan")
             if (ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint) {
                 throw TraversalChanged("Ignore rules changed during scan")
@@ -339,7 +346,7 @@ private data class AssemblySeed(
 @Serializable
 private data class PublicationBaseline(val identity: String, val summary: ObservationSummary)
 
-private data class PublicationResult<T>(val summary: ObservationSummary, val value: T)
+private data class PublicationResult<T>(val summary: ObservationSummary, val value: T, val mountScope: String? = null)
 
 @Serializable
 private data class AssemblyCursor(
@@ -653,7 +660,7 @@ private fun <T : Any> observeRootResult(
                             result.unchanged && freshTraversal && result.evidence.snapshotIdentity == null -> {
                                 result.evidence.validate(resolveRoot, work, enumeration)
                                 val summary = requireNotNull(base)
-                                PublicationResult(summary, resultOf(summary) { requireNotNull(previous) })
+                                PublicationResult(summary, resultOf(summary) { requireNotNull(previous) }, result.evidence.mountScope)
                             }
                             enumeration == null -> {
                                 replaceObservationFile(current, beforePublish = {
@@ -684,7 +691,9 @@ private fun <T : Any> observeRootResult(
                     val publishedIdentity = runCatching { stagedIdentity(current) }.getOrNull()
                     if (publishedIdentity != null) {
                         runCatching { savePublicationBaseline(baselinePath, publishedIdentity, observation.summary) }
-                        runCatching { enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal) }
+                        runCatching {
+                            enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal, mountScope = observation.mountScope)
+                        }
                     }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
                     runCatching { Files.deleteIfExists(checkpointPath) }
@@ -751,7 +760,7 @@ private fun <T : Any> resumePublication(
             baseIdentity != liveBaseIdentity
         ) throw IOException("Pending observation files were replaced")
         work.check()
-        pending.unchanged to PublicationResult(summary, value)
+        pending.unchanged to PublicationResult(summary, value, pending.evidence.mountScope)
     } catch (failure: ObservationBudgetReached) {
         throw failure
     } catch (failure: Exception) {
@@ -783,13 +792,17 @@ private fun collectObservation(
     val rootAttributes = Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
     require(rootAttributes.isDirectory && rootAttributes.fileKey() != null)
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
-    val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
+    val os = System.getProperty("os.name")
+    val filesystem = if (enumeration == null) "" else runCatching { Files.getFileStore(root).type() }.getOrDefault("")
+    val mountScope = if (os == "Linux" && filesystem == "exfat") linuxMountScope(root) else null
+    val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
-    val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity)) null else {
-        val filesystem = if (snapshot != null) "apfs" else runCatching { Files.getFileStore(root).type() }.getOrDefault("")
-        DirectoryPageBackend.forFilesystem(System.getProperty("os.name"), filesystem, System.getProperty("os.arch"))
+    val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
+        (filesystem == "exfat" && mountScope == null)
+    ) null else {
+        DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
     }
     val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity" +
         (snapshot?.let { "/apfs-$it" } ?: "") +
@@ -803,6 +816,7 @@ private fun collectObservation(
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
     val indexed = enumeration?.hasPublishedRows(previousIdentity) == true
+    val reusePublished = mountScope == null || enumeration?.publishedMountMatches(previousIdentity, mountScope) == true
     val files = mutableListOf<ObservedFile>()
     val rules = SietchIgnoreChain.create()
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
@@ -818,7 +832,9 @@ private fun collectObservation(
             visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
             val indicators = changeIndicators(dir)
-            if (indicators.device != device)
+            if (indicators.device != device ||
+                mountScope != null && uniqueLinuxMountId(dir)?.toString() != mountScope.substringAfterLast('/')
+            )
                 throw IOException("Nested mount prevents complete enumeration")
 
             val ignoreFile = dir.resolve(".sietchignore")
@@ -863,11 +879,12 @@ private fun collectObservation(
             if (expected.device != device) return FileVisitResult.CONTINUE
             val (fingerprint, size) = expected
             val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
-            val cached = sequenceOf(previousFile, checkpoint.find(path)).filterNotNull()
+            val cached = sequenceOf(previousFile?.takeIf { reusePublished }, checkpoint.find(path)?.takeIf { mountScope == null })
+                .filterNotNull()
                 .firstOrNull { it.fingerprint == fingerprint && it.size == size }
                 ?: enumeration?.observed(path)?.takeIf { it.fingerprint == fingerprint && it.size == size }
             val observed = cached ?: ObservedFile(
-                path, hashObservedFile(file, path, expected, work, checkpoint),
+                path, hashObservedFile(file, path, expected, work, checkpoint, mountScope),
                 size, fingerprint, Instant.now().toString(),
             )
             if (cached == null) {
@@ -902,6 +919,7 @@ private fun collectObservation(
         directoryEpoch = epoch?.started,
         apfsSnapshot = snapshot,
         btrfsSnapshot = btrfsSnapshot,
+        mountScope = mountScope,
     )
 
     work.check()
@@ -923,6 +941,19 @@ private fun collectObservation(
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
+
+private fun linuxMountScope(path: Path): String? {
+    if (System.getProperty("os.name") != "Linux") return null
+    val mount = uniqueLinuxMountId(path) ?: return null
+    return try {
+        val boot = Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).trim()
+        "${UUID.fromString(boot)}/$mount"
+    } catch (_: IOException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
+    }
+}
 
 private fun mountedBtrfsSnapshot(path: Path, work: ObservationWork): String? {
     if (System.getProperty("os.name") != "Linux") return null
@@ -1321,9 +1352,11 @@ private fun hashObservedFile(
     expected: ChangeIndicators,
     work: ObservationWork,
     checkpoint: ObservationCheckpoint,
+    mountScope: String?,
 ): String {
     val (fingerprint, size) = expected
-    val partial = checkpoint.partial(relativePath, fingerprint, size)
+    val partialFingerprint = fingerprint + (mountScope?.let { "/$it" } ?: "")
+    val partial = checkpoint.partial(relativePath, partialFingerprint, size)
     val restored = partial?.let { runCatching { SHA256Digest(it.digestState) }.getOrNull() }
     val digest = restored ?: SHA256Digest()
     var offset = if (restored == null) 0L else requireNotNull(partial).offset
@@ -1331,7 +1364,7 @@ private fun hashObservedFile(
     fun persistProgress() {
         if (offset <= persisted || offset >= size) return
         if (changeIndicators(file) != expected) throw IOException("File changed during hashing")
-        checkpoint.savePartial(relativePath, fingerprint, size, offset, digest)
+        checkpoint.savePartial(relativePath, partialFingerprint, size, offset, digest)
         persisted = offset
     }
     FileChannel.open(file, READ, NOFOLLOW_LINKS).use { input ->

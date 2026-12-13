@@ -20,7 +20,9 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EXT4_X64("c", "getdents64", 0x000B0000),
     LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000),
     LINUX_BTRFS_X64("c", "getdents64", 0x000B0000),
-    LINUX_BTRFS_ARM64("c", "getdents64", 0x0008C000);
+    LINUX_BTRFS_ARM64("c", "getdents64", 0x0008C000),
+    LINUX_EXFAT_X64("c", "getdents64", 0x000B0000),
+    LINUX_EXFAT_ARM64("c", "getdents64", 0x0008C000);
 
     val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
 
@@ -32,8 +34,26 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
                 os == "Linux" && filesystem == "btrfs" && architecture in setOf("amd64", "x86_64") -> LINUX_BTRFS_X64
                 os == "Linux" && filesystem == "btrfs" && architecture in setOf("aarch64", "arm64") -> LINUX_BTRFS_ARM64
+                os == "Linux" && filesystem == "exfat" && architecture in setOf("amd64", "x86_64") -> LINUX_EXFAT_X64
+                os == "Linux" && filesystem == "exfat" && architecture in setOf("aarch64", "arm64") -> LINUX_EXFAT_ARM64
                 else -> null
             }
+    }
+}
+
+internal fun uniqueLinuxMountId(path: Path): Long? {
+    val statx = try {
+        NativeLibrary.getInstance("c").getFunction("statx")
+    } catch (_: UnsatisfiedLinkError) {
+        return null
+    }
+    val uniqueMountId = 0x4000
+    return Memory(256).use { stat ->
+        stat.clear()
+        // AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_MNT_ID_UNIQUE.
+        if (statx.invokeInt(arrayOf(-100, path.toString(), 0x100, uniqueMountId, stat)) != 0 ||
+            stat.getInt(0) and uniqueMountId == 0
+        ) null else stat.getLong(0x90).takeIf { it > 0 }
     }
 }
 
