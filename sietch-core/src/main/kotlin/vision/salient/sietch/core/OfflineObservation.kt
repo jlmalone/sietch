@@ -961,6 +961,12 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                     if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
                 }
             }
+            if (cursor != persisted) persist()
+            if (offsets != null) {
+                if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
+                revalidateMutableFiles(pending, files, root, work, offsets, cursor.mutableFiles, workers, workerCount, batchSize)
+                if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
+            }
         } catch (_: TimeoutException) {
             defer(ObservationBudgetReached("File validation time budget exhausted", timeLimited = true))
         } catch (failure: ExecutionException) {
@@ -975,18 +981,12 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         } finally {
             workers?.shutdownNow()
         }
-        if (cursor != persisted) persist()
-        if (offsets != null) {
-            if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
-            revalidateMutableFiles(pending, files, root, work, offsets, cursor.mutableFiles)
-            if (cursor.mutableIndexIdentity != stagedIdentity(files.mutableIndex)) throw StagedFilesChanged()
-        }
     }
 }
 
 private fun revalidateMutableFiles(
     pending: PendingPublication, files: PublicationFiles, root: Path, work: ObservationWork,
-    offsets: FileChannel, mutableFiles: Int,
+    offsets: FileChannel, mutableFiles: Int, workers: ExecutorService?, workerCount: Int, batchSize: Int,
 ) {
     if (mutableFiles == 0) return
     offsets.position(0)
@@ -995,16 +995,23 @@ private fun revalidateMutableFiles(
         val size = channel.size()
         DataInputStream(Channels.newInputStream(channel)).use { records ->
             var previous = -1L
-            withLinuxStatxBatch {
-                repeat(mutableFiles) {
+            var remaining = mutableFiles
+            while (remaining > 0) {
+                val batch = List(minOf(remaining, batchSize)) {
                     work.check()
                     val position = positions.readLong()
                     if (position <= previous || position >= size) throw IOException("Invalid mutable file checkpoint")
                     channel.position(position)
                     val (record) = records.readPublicationFileRecord(size - position)
-                    pending.evidence.validateFile(root, record, work)
                     previous = position
+                    record
                 }
+                if (workers == null || batch.size == 1) {
+                    withLinuxStatxBatch { batch.forEach { pending.evidence.validateFile(root, it, work) } }
+                } else validateBatch(workers, workerCount, batch.size, work) { index ->
+                    pending.evidence.validateFile(root, batch[index], work)
+                }
+                remaining -= batch.size
             }
         }
     }
