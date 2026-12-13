@@ -2239,10 +2239,22 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
         }
     }
     try {
-        val linuxFind = System.getProperty("os.name") == "Linux" && Files.isExecutable(Path.of("/usr/bin/find"))
-        if (request.native || linuxFind) {
+        val linuxDirectory = if (linuxDescriptorHashingAvailable() && Files.isExecutable(Path.of("/usr/bin/find"))) {
+            linuxScopedMetadata(path, directory = true)
+        } else null
+        if (linuxDirectory != null) {
+            if (linuxDirectory.fingerprint != request.fingerprint ||
+                (scope != null && linuxDirectory.mountId.toString() != scope.substringAfterLast('/'))
+            ) throw DirectoryEvidenceChanged(request.path)
             ListingSpool(work).use { spool ->
-                if (spool.captureNative(path, linuxFind)) retain(spool)
+                val captured = withLinuxCatalogDirectory(path, linuxDirectory) { directory ->
+                    spool.captureNative(directory, linuxFind = true)
+                }
+                if (captured) retain(spool)
+            }
+        } else if (request.native) {
+            ListingSpool(work).use { spool ->
+                if (spool.captureNative(path, linuxFind = false)) retain(spool)
             }
         } else {
             ListingSpool(work).use { spool ->
@@ -2257,6 +2269,8 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
                 retain(spool)
             }
         }
+    } catch (failure: LinuxCatalogFileChanged) {
+        throw DirectoryEvidenceChanged(request.path).apply { initCause(failure) }
     } catch (_: ListingCaptureFull) {
         // The ordinary streaming path remains selected for this directory.
     } catch (failure: ObservationBudgetReached) {

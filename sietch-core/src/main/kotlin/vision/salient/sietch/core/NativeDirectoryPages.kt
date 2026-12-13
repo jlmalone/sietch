@@ -198,7 +198,32 @@ internal class LinuxCatalogFileChanged : IOException("Opened file no longer matc
 internal fun <T> withLinuxCatalogFile(
     path: Path, mountId: Long, fingerprint: String, size: Long, requireVerity: Boolean,
     read: (FileChannel, () -> Unit) -> T,
-): T {
+): T = withLinuxCatalogDescriptor(path) { descriptor ->
+    fun validate() {
+        val attributes = linuxScopedMetadata(descriptor, "", 0x1000, directory = false)
+        if (attributes == null || (requireVerity && !attributes.verity) || attributes.mountId != mountId ||
+            attributes.fingerprint != fingerprint || attributes.size != size
+        ) throw LinuxCatalogFileChanged()
+    }
+    validate()
+    FileChannel.open(Path.of("/proc/self/fd/$descriptor"), READ).use { read(it, ::validate) }
+}
+
+internal fun <T> withLinuxCatalogDirectory(path: Path, expected: LinuxScopedMetadata, read: (Path) -> T): T =
+    withLinuxCatalogDescriptor(path) { descriptor ->
+        fun validate() {
+            if (linuxScopedMetadata(descriptor, "", 0x1000, directory = true) != expected) {
+                throw LinuxCatalogFileChanged()
+            }
+        }
+        validate()
+        val heldPath = Path.of("/proc", ProcessHandle.current().pid().toString(), "fd", descriptor.toString())
+        val result = read(heldPath)
+        validate()
+        result
+    }
+
+private fun <T> withLinuxCatalogDescriptor(path: Path, use: (Int) -> T): T {
     val noFollow = linuxCatalogNoFollowFlag() ?: throw IOException("File descriptor validation is unavailable on this architecture")
     val library = NativeLibrary.getInstance("c")
     val close = library.getFunction("close")
@@ -212,14 +237,7 @@ internal fun <T> withLinuxCatalogFile(
         }
     }
     try {
-        fun validate() {
-            val attributes = linuxScopedMetadata(descriptor, "", 0x1000, directory = false)
-            if (attributes == null || (requireVerity && !attributes.verity) || attributes.mountId != mountId ||
-                attributes.fingerprint != fingerprint || attributes.size != size
-            ) throw LinuxCatalogFileChanged()
-        }
-        validate()
-        return FileChannel.open(Path.of("/proc/self/fd/$descriptor"), READ).use { read(it, ::validate) }
+        return use(descriptor)
     } finally {
         close.invokeInt(arrayOf(descriptor))
     }

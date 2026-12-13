@@ -130,8 +130,9 @@ consume fewer bytes. Existing absolute-path captures remain readable.
 If initial capture runs out of time, the next matching traversal gives
 that directory one capture attempt before it walks other directories.
 Sietch checks the directory identity before and after this attempt.
-On macOS and Linux installations with `/usr/bin/find`, the command-line
-retry writes directly to the private spool with a process file-size limit.
+The command-line retry writes directly to the private spool with a
+process file-size limit. On Linux it requires `/usr/bin/find` and a
+verified directory descriptor on x86-64 or arm64.
 An incomplete capture returns to streaming.
 Traversal can resume from the saved byte position without copying the
 completed listing into SQLite. The spool is discarded if its evidence
