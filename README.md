@@ -64,8 +64,11 @@ and content revision rules remain the same.
 The scheduled `observe` command consumes a revision and file-count summary,
 so it can commit a validated staged file without decoding all result rows.
 The local summary is bound to the published file's identity. Full-result
-library calls still return all rows, and a new traversal can read the prior
-catalog to reuse file hashes.
+library calls still return all rows. Successful bounded scans also retain an
+indexed row cache bound to the published file. New traversals can reuse hashes
+from that cache without decoding the prior catalog. An older publication or
+a replaced file falls back to reading the prior JSON. Before starting a new
+traversal, the scanner clears obsolete working rows in bounded batches.
 
 File byte-verification times describe when those bytes were hashed. In-place
 edits can occur after metadata checks, so transfer cleanup still requires

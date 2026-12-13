@@ -539,7 +539,7 @@ private fun <T : Any> observeRootResult(
                     )
                     var freshTraversal = false
                     val observation = resumed ?: collectObservation(
-                        originId, rootId, previous, resolveRoot, work, checkpoint, enumeration,
+                        originId, rootId, base, currentIdentity, { previous }, resolveRoot, work, checkpoint, enumeration,
                     ).let { result ->
                         freshTraversal = !result.resumedTraversal
                         when {
@@ -573,9 +573,12 @@ private fun <T : Any> observeRootResult(
                         }
                     }
                     runCatching { pendingFiles.discard() }
-                    runCatching { savePublicationBaseline(baselinePath, stagedIdentity(current), observation.summary) }
+                    val publishedIdentity = runCatching { stagedIdentity(current) }.getOrNull()
+                    if (publishedIdentity != null) {
+                        runCatching { savePublicationBaseline(baselinePath, publishedIdentity, observation.summary) }
+                        runCatching { enumeration?.finishScan(publishedIdentity, pruneListings = freshTraversal) }
+                    }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
-                    runCatching { enumeration?.finishScan(pruneListings = freshTraversal) }
                     runCatching { Files.deleteIfExists(checkpointPath) }
                     runCatching { checkpoint.discardPartial() }
                     observation.value
@@ -657,7 +660,9 @@ private fun <T : Any> resumePublication(
 private fun collectObservation(
     originId: String,
     rootId: String,
-    previous: RootObservation?,
+    previous: ObservationSummary?,
+    previousIdentity: String?,
+    readPrevious: () -> RootObservation?,
     resolveRoot: () -> Path,
     work: ObservationWork,
     checkpoint: ObservationCheckpoint,
@@ -671,10 +676,11 @@ private fun collectObservation(
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}"
     enumeration?.bindRoot(rootIdentity)
-    val base = "v2/$originId/$rootId/${previous?.revision}/${previous?.observedAt}"
-    val epoch = enumeration?.beginTraversal(base, started.toString())
+    val base = "v3/$originId/$rootId/${previous?.revision}/${previous?.observedAt}/$previousIdentity"
+    val epoch = enumeration?.beginTraversal(base, started.toString(), work::check)
     val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
-    val previousFiles = previous?.files.orEmpty().associateBy(ObservedFile::relativePath)
+    val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
+    val indexed = enumeration?.hasPublishedRows(previousIdentity) == true
     val files = mutableListOf<ObservedFile>()
     val rules = SietchIgnoreChain.create()
     val directoryRules = mutableMapOf<Path, SietchIgnore>()
@@ -733,7 +739,8 @@ private fun collectObservation(
             val expected = changeIndicators(file, regularOnly = true)
             if (expected.device != device) return FileVisitResult.CONTINUE
             val (fingerprint, size) = expected
-            val cached = sequenceOf(previousFiles[path], checkpoint.find(path)).filterNotNull()
+            val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
+            val cached = sequenceOf(previousFile, checkpoint.find(path)).filterNotNull()
                 .firstOrNull { it.fingerprint == fingerprint && it.size == size }
                 ?: enumeration?.observed(path)?.takeIf { it.fingerprint == fingerprint && it.size == size }
             val observed = cached ?: ObservedFile(
@@ -744,7 +751,7 @@ private fun collectObservation(
                 if (enumeration == null) checkpoint.record(observed)
                 else enumeration.record(observed)
             }
-            if (enumeration == null) files += observed else enumeration.stage(observed, previousFiles[path])
+            if (enumeration == null) files += observed else enumeration.stage(observed, previousFile)
             return FileVisitResult.CONTINUE
         }
     }
@@ -757,7 +764,10 @@ private fun collectObservation(
             throw failure
         // macOS NTFS can reject Java's directory stream while native find can enumerate it.
         enumeration?.rememberNative(rootIdentity)
-        return collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration, nativeWalk = true)
+        return collectObservation(
+            originId, rootId, previous, previousIdentity, readPrevious, resolveRoot,
+            work, checkpoint, enumeration, nativeWalk = true,
+        )
     }
 
     val completeDirectories = enumeration?.stagedDirectories(work::check) ?: directories.values.map { it.evidence }
@@ -766,12 +776,13 @@ private fun collectObservation(
     work.check()
     val orderedFiles = if (enumeration == null) files.sortedBy(ObservedFile::relativePath) else emptyList()
     val fileCount = enumeration?.stagedFileCount() ?: orderedFiles.size
-    val unchanged = previous != null && if (enumeration == null) previous.files == orderedFiles
-        else previous.files.size == fileCount && !enumeration.stagedFilesDiffer()
+    val unchanged = previous != null && if (enumeration == null) readPrevious()?.files == orderedFiles
+        else previous.fileCount == fileCount && !enumeration.stagedFilesDiffer()
     // observedAt belongs to the immutable revision exchanged by CHOAM.
     // A successful unchanged scan advances the separate local freshness marker.
-    val observation = if (unchanged) requireNotNull(previous) else RootObservation(
-        originId, rootId, Math.addExact(previous?.revision ?: 0L, 1L), epoch?.started ?: started.toString(),
+    val observation = RootObservation(
+        originId, rootId, if (unchanged) requireNotNull(previous).revision else Math.addExact(previous?.revision ?: 0L, 1L),
+        if (unchanged) requireNotNull(previous).observedAt else epoch?.started ?: started.toString(),
         orderedFiles,
     )
     return CollectedObservation(

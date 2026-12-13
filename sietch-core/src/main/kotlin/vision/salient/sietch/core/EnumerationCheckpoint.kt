@@ -52,6 +52,17 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 )
             """.trimIndent())
             it.executeUpdate("CREATE INDEX IF NOT EXISTS traversal_output_differs ON traversal_output(differs)")
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS traversal_output_b (
+                    sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
+                )
+            """.trimIndent())
+            it.executeUpdate("CREATE INDEX IF NOT EXISTS traversal_output_b_differs ON traversal_output_b(differs)")
+            it.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS published_output_slot (
+                    id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, identity TEXT NOT NULL
+                )
+            """.trimIndent())
             it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_epoch (id INTEGER PRIMARY KEY, base TEXT NOT NULL, started TEXT NOT NULL)")
         }
         connection.autoCommit = false
@@ -66,6 +77,31 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     private var pending = 0
     private var listingBytes: Long? = null
     private var boundRoot: String? = null
+    private val publishedSlot = connection.createStatement().use { statement ->
+        statement.executeQuery("SELECT slot, identity FROM published_output_slot WHERE id=1").use { rows ->
+            if (!rows.next()) null else {
+                val slot = rows.getInt(1)
+                if (slot !in 0..1) throw IOException("Invalid published catalog row index")
+                slot to rows.getString(2)
+            }
+        }
+    }
+    private val workingSlot = if (publishedSlot?.first == 0) 1 else 0
+    private val workingTable = outputTable(workingSlot)
+    private val publishedLookup = publishedSlot?.let {
+        connection.prepareStatement("SELECT observation FROM ${outputTable(it.first)} WHERE sort_key=?")
+    }
+
+    private fun outputTable(slot: Int) = if (slot == 0) "traversal_output" else "traversal_output_b"
+
+    fun hasPublishedRows(identity: String?): Boolean = identity != null && identity == publishedSlot?.second
+
+    fun publishedRow(path: String): ObservedFile? = publishedLookup?.let { statement ->
+        statement.setBytes(1, path.toByteArray(Charsets.UTF_16BE))
+        statement.executeQuery().use { rows ->
+            if (rows.next()) Json.decodeFromString<ObservedFile>(rows.getString(1)) else null
+        }
+    }
 
     fun bindRoot(rootIdentity: String) {
         if (boundRoot == rootIdentity) return
@@ -82,8 +118,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 it.executeUpdate("DELETE FROM large_listing_pages")
                 it.executeUpdate("DELETE FROM large_listings")
                 it.executeUpdate("DELETE FROM used_listings")
-                it.executeUpdate("DELETE FROM traversal_directories")
-                it.executeUpdate("DELETE FROM traversal_output")
                 it.executeUpdate("DELETE FROM traversal_epoch")
             }
             connection.prepareStatement("""
@@ -110,7 +144,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     data class TraversalDirectory(val evidence: PublicationDirectory, val offset: Long, val complete: Boolean)
     data class TraversalEpoch(val started: String, val resumed: Boolean)
 
-    fun beginTraversal(base: String, started: String): TraversalEpoch {
+    fun beginTraversal(base: String, started: String, check: () -> Unit): TraversalEpoch {
         val saved = connection.createStatement().use {
             it.executeQuery("SELECT base, started FROM traversal_epoch WHERE id=1").use { rows ->
                 if (rows.next()) rows.getString(1) to rows.getString(2) else null
@@ -118,6 +152,18 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
         if (saved != null && saved.first == base) return TraversalEpoch(saved.second, resumed = true)
         resetTraversal()
+        // Invalidate the old epoch before deleting its rows. A budget stop
+        // leaves only disposable rows, and the next cycle resumes clearing them.
+        for (table in listOf("traversal_directories", workingTable)) {
+            do {
+                check()
+                val deleted = connection.createStatement().use {
+                    it.executeUpdate("DELETE FROM $table WHERE rowid IN (SELECT rowid FROM $table LIMIT 2048)")
+                }
+                connection.commit()
+                pending = 0
+            } while (deleted > 0)
+        }
         connection.prepareStatement("INSERT INTO traversal_epoch(id, base, started) VALUES (1, ?, ?)").use {
             it.setString(1, base)
             it.setString(2, started)
@@ -170,7 +216,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     private val stageFile = connection.prepareStatement("""
-        INSERT INTO traversal_output(sort_key, observation, differs) VALUES (?, ?, ?)
+        INSERT INTO $workingTable(sort_key, observation, differs) VALUES (?, ?, ?)
         ON CONFLICT(sort_key) DO UPDATE SET observation=excluded.observation, differs=excluded.differs
     """.trimIndent())
 
@@ -197,7 +243,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun stagedFileCount(): Int =
         connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT count(*) FROM traversal_output").use { rows ->
+            statement.executeQuery("SELECT count(*) FROM $workingTable").use { rows ->
                 rows.next()
                 rows.getLong(1).also { if (it !in 0L..Int.MAX_VALUE.toLong()) throw IOException("Catalog row count exceeds supported range") }.toInt()
             }
@@ -205,12 +251,12 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun stagedFilesDiffer(): Boolean =
         connection.createStatement().use { statement ->
-            statement.executeQuery("SELECT 1 FROM traversal_output WHERE differs=1 LIMIT 1").use { it.next() }
+            statement.executeQuery("SELECT 1 FROM $workingTable WHERE differs=1 LIMIT 1").use { it.next() }
         }
 
     fun stagedFilePage(after: String?): List<ObservedFile> {
         val filter = if (after == null) "" else "WHERE sort_key>?"
-        return connection.prepareStatement("SELECT observation FROM traversal_output $filter ORDER BY sort_key LIMIT 128").use { statement ->
+        return connection.prepareStatement("SELECT observation FROM $workingTable $filter ORDER BY sort_key LIMIT 128").use { statement ->
             if (after != null) statement.setBytes(1, after.toByteArray(Charsets.UTF_16BE))
             statement.executeQuery().use { rows ->
                 buildList {
@@ -224,8 +270,6 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
 
     fun resetTraversal() {
         connection.createStatement().use {
-            it.executeUpdate("DELETE FROM traversal_directories")
-            it.executeUpdate("DELETE FROM traversal_output")
             it.executeUpdate("DELETE FROM traversal_epoch")
         }
         pending++
@@ -459,7 +503,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         pending = 0
     }
 
-    fun finishScan(pruneListings: Boolean = true) {
+    fun finishScan(publishedIdentity: String, pruneListings: Boolean = true) {
         // Keep only used, complete listings. Future walks still validate each
         // cached directory identity and visit all listed children.
         connection.createStatement().use {
@@ -471,6 +515,14 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                 it.executeUpdate("DELETE FROM large_listings WHERE path NOT IN (SELECT path FROM used_listings)")
             }
             it.executeUpdate("DELETE FROM used_listings")
+        }
+        connection.prepareStatement("""
+            INSERT INTO published_output_slot(id, slot, identity) VALUES (1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET slot=excluded.slot, identity=excluded.identity
+        """.trimIndent()).use {
+            it.setInt(1, workingSlot)
+            it.setString(2, publishedIdentity)
+            it.executeUpdate()
         }
         resetTraversal()
         connection.commit()
