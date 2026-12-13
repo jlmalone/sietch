@@ -52,6 +52,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
                     path TEXT PRIMARY KEY, start INTEGER NOT NULL, next INTEGER NOT NULL, digest TEXT NOT NULL
                 )
             """.trimIndent())
+            it.executeUpdate("CREATE TABLE IF NOT EXISTS traversal_streaming_listings (path TEXT PRIMARY KEY)")
             it.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS traversal_output (
                     sort_key BLOB PRIMARY KEY, observation TEXT NOT NULL, differs INTEGER NOT NULL
@@ -167,7 +168,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         resetTraversal()
         // Invalidate the old epoch before deleting its rows. A budget stop
         // leaves only disposable rows, and the next cycle resumes clearing them.
-        for (table in listOf("traversal_directories", "traversal_native_positions", workingTable)) {
+        for (table in listOf("traversal_directories", "traversal_native_positions", "traversal_streaming_listings", workingTable)) {
             do {
                 check()
                 val deleted = connection.createStatement().use {
@@ -240,6 +241,19 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
             it.executeUpdate()
         }
         if (++pending >= 256) flush()
+    }
+
+    fun streamsNativeListing(path: String): Boolean =
+        connection.prepareStatement("SELECT 1 FROM traversal_streaming_listings WHERE path=?").use {
+            it.setString(1, path)
+            it.executeQuery().use { rows -> rows.next() }
+        }
+
+    fun rememberStreamingListing(path: String) {
+        connection.prepareStatement("INSERT OR IGNORE INTO traversal_streaming_listings(path) VALUES (?)").use {
+            it.setString(1, path)
+            pending += it.executeUpdate()
+        }
     }
 
     fun finishDirectory(path: String) {

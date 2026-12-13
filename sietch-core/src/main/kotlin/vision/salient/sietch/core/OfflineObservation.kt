@@ -45,6 +45,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.xml.XMLConstants
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
@@ -1110,9 +1111,17 @@ private fun walkListed(
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
     } else if (pageBackend != null && enumeration != null && walkNativePages(enumeration, pageBackend)) {
         // All pages were consumed, including a positive end-of-directory read.
+    } else if (native && enumeration?.streamsNativeListing(relative) == true) {
+        checkDirectory()
+        work.nativeListing {
+            withNativeListing(path, work) { visitListing(it, persisted = false) }
+        }
     } else if (native) {
         var persisted = false
-        readNativeListing(path, work, stream = {
+        readNativeListing(path, work, captureTimedOut = {
+            enumeration?.rememberStreamingListing(relative)
+        }, stream = {
+            enumeration?.rememberStreamingListing(relative)
             checkDirectory()
             visitListing(it, persisted = false)
         }) { file, size ->
@@ -1287,10 +1296,12 @@ private fun appendListingNameBytes(name: ByteArrayOutputStream, buffer: ByteArra
 }
 
 private fun readNativeListing(
-    path: Path, work: ObservationWork, stream: (InputStream) -> Unit, consume: (FileChannel, Long) -> Unit,
+    path: Path, work: ObservationWork, captureTimedOut: () -> Unit,
+    stream: (InputStream) -> Unit, consume: (FileChannel, Long) -> Unit,
 ) {
     val spool = Files.createTempFile(work.state, "native-listing-", ".tmp")
     var bytes = 0L
+    var capturing = true
     try {
         FileChannel.open(spool, READ, WRITE, DELETE_ON_CLOSE, NOFOLLOW_LINKS).use { file ->
             val output = Channels.newOutputStream(file)
@@ -1301,6 +1312,7 @@ private fun readNativeListing(
                     while (length >= 0) {
                         work.check()
                         if (!work.reserveListingSpool(length)) {
+                            capturing = false
                             file.position(0)
                             val remainder = SequenceInputStream(buffer.inputStream(0, length), input)
                             SequenceInputStream(Channels.newInputStream(file), remainder).use(stream)
@@ -1313,12 +1325,16 @@ private fun readNativeListing(
                     true
                 }
             }
+            capturing = false
             if (spooled) {
                 work.check()
                 file.position(0)
                 consume(file, bytes)
             }
         }
+    } catch (failure: ObservationBudgetReached) {
+        if (capturing) captureTimedOut()
+        throw failure
     } finally {
         work.releaseListingSpool(bytes)
         Files.deleteIfExists(spool)
@@ -1331,16 +1347,29 @@ private fun <T> withNativeListing(path: Path, work: ObservationWork, read: (Inpu
         "/usr/bin/find", "-x", path.toString(), "-mindepth", "1", "-maxdepth", "1", "-print0",
     ).redirectError(ProcessBuilder.Redirect.DISCARD).start()
     val timer = Timer(true)
+    val timedOut = AtomicBoolean()
     try {
         timer.schedule(object : TimerTask() {
-            override fun run() { process.destroyForcibly() }
+            override fun run() {
+                timedOut.set(true)
+                process.destroyForcibly()
+            }
         }, work.nativeListingMillis())
-        val result = process.inputStream.use(read)
+        val result = try {
+            process.inputStream.use(read)
+        } catch (failure: IOException) {
+            if (timedOut.get() && failure !is TraversalChanged) {
+                throw ObservationBudgetReached("Native directory enumeration timed out").apply { addSuppressed(failure) }
+            }
+            throw failure
+        }
         work.check()
         if (!process.waitFor(minOf(2_000, work.nativeListingMillis()), TimeUnit.MILLISECONDS) ||
             process.exitValue() != 0
-        )
+        ) {
+            if (timedOut.get()) throw ObservationBudgetReached("Native directory enumeration timed out")
             throw IOException("Native directory enumeration did not complete")
+        }
         work.check()
         return result
     } finally {
