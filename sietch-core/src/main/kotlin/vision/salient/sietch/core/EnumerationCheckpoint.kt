@@ -377,10 +377,55 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
         }
     }
 
+    private fun reserveListing(path: String, size: Long): Long? {
+        if (size > LISTING_LIMIT) return null
+        var total = listingTotalAfterReplacement(path, size)
+        if (total <= LISTING_LIMIT) return total
+
+        // An unfinished directory may still have an active reader or a durable
+        // cursor. Completed directories and listings from earlier scans can be
+        // discarded without invalidating either.
+        val candidates = connection.prepareStatement("""
+            SELECT listings.path, listings.bytes
+            FROM (
+                SELECT path, length(listing) AS bytes FROM native_listings
+                UNION ALL
+                SELECT path, bytes FROM large_listings
+            ) AS listings
+            WHERE listings.path <> ? AND NOT EXISTS (
+                SELECT 1 FROM traversal_directories
+                WHERE path = listings.path AND complete = 0
+            )
+            LIMIT 128
+        """.trimIndent()).use {
+            it.setString(1, path)
+            it.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add(rows.getString(1) to rows.getLong(2))
+                }
+            }
+        }
+        var reclaimed = 0L
+        transactListing {
+            for ((oldPath, bytes) in candidates) {
+                deleteListing(oldPath, "native_listings")
+                deleteListing(oldPath, "large_listing_pages")
+                deleteListing(oldPath, "large_listings")
+                reclaimed += bytes
+                total -= bytes
+                if (total <= LISTING_LIMIT) break
+            }
+        }
+        if (reclaimed > 0) {
+            listingBytes = checkNotNull(listingBytes) - reclaimed
+            pending++
+        }
+        return total.takeIf { it <= LISTING_LIMIT }
+    }
+
     fun recordListing(path: String, identity: String, listing: ByteArray): Boolean {
         if (listing.isEmpty()) return false
-        val updatedTotal = listingTotalAfterReplacement(path, listing.size.toLong())
-        if (updatedTotal > LISTING_LIMIT) return false
+        val updatedTotal = reserveListing(path, listing.size.toLong()) ?: return false
         deleteListing(path, "large_listing_pages")
         deleteListing(path, "large_listings")
         connection.prepareStatement("""
@@ -399,8 +444,7 @@ internal class EnumerationCheckpoint(path: Path) : AutoCloseable {
     }
 
     fun recordLargeListing(path: String, identity: String, size: Long, input: InputStream, check: () -> Unit): Boolean {
-        val updatedTotal = listingTotalAfterReplacement(path, size)
-        if (updatedTotal > LISTING_LIMIT) return false
+        val updatedTotal = reserveListing(path, size) ?: return false
         transactListing {
             deleteListing(path, "native_listings")
             deleteListing(path, "large_listing_pages")

@@ -834,19 +834,30 @@ private fun walkListed(
     } else if (checkpoint.offset != 0L) {
         throw TraversalChanged("Cached listing needed by a traversal cursor is unavailable")
     } else if (native) {
+        var persisted = false
         readNativeListing(path, work) { file, size ->
             checkDirectory()
             if (size <= MAX_DIRECTORY_LISTING_BYTES) {
                 val listing = Channels.newInputStream(file).readNBytes(size.toInt())
                 if (listing.size.toLong() != size) throw IOException("Incomplete directory listing")
                 if (listing.isNotEmpty() && listing.last() != 0.toByte()) throw IOException("Incomplete directory listing")
-                val persisted = enumeration?.recordListing(relative, identity, listing) == true
-                visitListing(listing.inputStream(), persisted)
+                persisted = enumeration?.recordListing(relative, identity, listing) == true
+                if (!persisted) visitListing(listing.inputStream(), persisted = false)
             } else {
-                val persisted = enumeration?.recordLargeListing(relative, identity, size, Channels.newInputStream(file), work::check) == true
-                file.position(0)
+                persisted = enumeration?.recordLargeListing(relative, identity, size, Channels.newInputStream(file), work::check) == true
+                if (!persisted) {
+                    file.position(0)
+                    checkDirectory()
+                    visitListing(Channels.newInputStream(file), persisted = false)
+                }
+            }
+        }
+        if (persisted) {
+            val listing = enumeration?.listing(relative, identity)
+                ?: throw IOException("Persisted directory listing is unavailable")
+            listing.use {
                 checkDirectory()
-                visitListing(Channels.newInputStream(file), persisted)
+                visitListing(it, persisted = true)
             }
         }
     } else {

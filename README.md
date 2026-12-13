@@ -53,6 +53,8 @@ Bounded traversal also saves completed subtrees, their file observations, and
 the byte offset after each completed child in a cached directory listing.
 The next cycle can continue directly in the cached listing, and a different
 root or changed directory and ignore evidence invalidates saved progress.
+When the cache fills, new listings can reclaim space from completed
+directories and prior scans. Listings for unfinished directories stay pinned.
 If a listing exceeds cache capacity, that directory still uses a streaming
 walk. Completed child subtrees remain reusable.
 
