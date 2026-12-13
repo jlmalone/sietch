@@ -476,8 +476,10 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
             .takeIf { it.fileIndexIdentity == pending.fileIndexIdentity }
     } else null
     var cursor = start ?: PublicationProgress(pending.fileIndexIdentity, 0, 0)
+    var persisted = start
     fun persist() {
         replaceObservation(files.progress, Json.encodeToString(PublicationProgress.serializer(), cursor))
+        persisted = cursor
     }
     try {
         FileChannel.open(files.fileIndex, READ, NOFOLLOW_LINKS).use { channel ->
@@ -502,17 +504,18 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
                         indicators.device.toString() != pending.evidence.device
                     ) throw IOException("Pending observation file changed")
                     cursor = cursor.copy(offset = cursor.offset + Int.SIZE_BYTES + length, checkedFiles = cursor.checkedFiles + 1)
+                    if (cursor.checkedFiles - (persisted?.checkedFiles ?: 0) >= 256) persist()
                 }
                 if (cursor.offset != size) throw IOException("Pending observation file index has trailing records")
             }
         }
     } catch (failure: ObservationBudgetReached) {
-        if (cursor != start) {
+        if (cursor != persisted) {
             try { persist() } catch (error: IOException) { failure.addSuppressed(error) }
         }
         throw failure
     }
-    if (cursor != start) persist()
+    if (cursor != persisted) persist()
 }
 
 private fun publicationPath(root: Path, relative: String): Path {
@@ -657,7 +660,7 @@ private fun <T : Any> observeRootResult(
                     ).let { result ->
                         freshTraversal = !result.resumedTraversal
                         when {
-                            result.unchanged && freshTraversal && result.evidence.snapshotIdentity == null -> {
+                            result.unchanged && enumeration == null -> {
                                 result.evidence.validate(resolveRoot, work, enumeration)
                                 val summary = requireNotNull(base)
                                 PublicationResult(summary, resultOf(summary) { requireNotNull(previous) }, result.evidence.mountScope)
@@ -682,7 +685,7 @@ private fun <T : Any> observeRootResult(
                                 assembleCatalog(pendingFiles, seed, enumeration, work)
                                 resumePublication(
                                     originId, rootId, base, currentIdentity, current, pendingFiles, work, resolveRoot, enumeration,
-                                    filesFresh = freshTraversal, resultOf = resultOf,
+                                    resultOf = resultOf,
                                 ) ?: throw TraversalChanged("Resumed traversal no longer matches the observed tree")
                             }
                         }
@@ -730,7 +733,7 @@ private data class CollectedObservation(
 
 private fun <T : Any> resumePublication(
     originId: String, rootId: String, base: ObservationSummary?, baseIdentity: String?, current: Path, files: PublicationFiles,
-    work: ObservationWork, resolveRoot: () -> Path, enumeration: EnumerationCheckpoint?, filesFresh: Boolean = false,
+    work: ObservationWork, resolveRoot: () -> Path, enumeration: EnumerationCheckpoint?,
     resultOf: (ObservationSummary, () -> RootObservation) -> T,
 ): PublicationResult<T>? {
     if (Files.notExists(files.marker, NOFOLLOW_LINKS)) return null
@@ -747,7 +750,7 @@ private fun <T : Any> resumePublication(
         ) throw IOException("Pending observation no longer matches its enrolled root")
         val root = pending.evidence.checkedRoot(resolveRoot)
         pending.evidence.requireTraversal(enumeration)
-        if (!filesFresh) validatePendingFiles(pending, files, root, work)
+        validatePendingFiles(pending, files, root, work)
         val value = resultOf(summary) {
             readPublicationFile(files.observation, RootObservation.serializer(), work).also {
                 if (it.summary() != summary) throw IOException("Pending observation does not match its summary")

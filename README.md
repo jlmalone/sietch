@@ -52,6 +52,9 @@ scan deadline. Publication still requires every directory check to succeed.
 Bounded scans read directory evidence in pages from the matching traversal
 checkpoint, so pending publication files do not duplicate the directory set.
 Until publication, the prior observation remains available.
+Every bounded scan validates the staged file metadata before publication,
+including unchanged scans. Sietch persists validation progress periodically
+so a forced stop can resume close to the last completed record.
 
 Bounded traversal also saves completed subtrees, their file observations, and
 the byte offset after each completed child in a cached directory listing.
