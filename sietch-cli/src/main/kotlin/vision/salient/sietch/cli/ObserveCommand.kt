@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import vision.salient.sietch.core.ObservationLimits
 import vision.salient.sietch.core.ObservationDeferred
 import vision.salient.sietch.core.matchesMountedApfsSnapshot
+import vision.salient.sietch.core.mountedApfsSnapshotTransaction
 import vision.salient.sietch.core.mountedLinuxBtrfsSnapshotIdentity
 import vision.salient.sietch.core.BtrfsSeriesSnapshot
 import vision.salient.sietch.core.mountedLinuxBtrfsSeriesSnapshot
@@ -42,6 +43,7 @@ private data class Enrollment(
     val mountPath: String? = null,
     val mountRoot: String = "/",
     val snapshotUuid: String? = null,
+    val apfsSnapshotSeries: Boolean = false,
     val btrfsSnapshotUuid: String? = null,
     val btrfsSnapshotSourceUuid: String? = null,
     val zfsSnapshot: String? = null,
@@ -81,6 +83,9 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             require(os.startsWith("Mac") && isCanonicalUuid(uuid) && enrollment.mountPath != null) {
                 "An APFS snapshot enrollment requires its UUID and mounted path on macOS"
             }
+        }
+        require(!enrollment.apfsSnapshotSeries || enrollment.snapshotUuid != null && isCanonicalUuid(enrollment.volumeUuid)) {
+            "An APFS snapshot series requires the volume UUID and the selected snapshot UUID"
         }
         val zfsSource = enrollment.zfsSnapshot
         val zfsGuid = enrollment.zfsSnapshotGuid
@@ -127,10 +132,11 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             UUID.fromString(enrollment.partitionUuid)
         }
         val relative = Path.of(enrollment.relativeRoot)
-        val fullBtrfsSnapshot = enrollment.relativeRoot == "." && (btrfsUuid != null || btrfsSourceUuid != null)
-        require(zfsMount != null || fullBtrfsSnapshot || !relative.isAbsolute && relative.toString().isNotEmpty() &&
+        val fullSnapshot = enrollment.relativeRoot == "." &&
+            (btrfsUuid != null || btrfsSourceUuid != null || enrollment.snapshotUuid != null)
+        require(zfsMount != null || fullSnapshot || !relative.isAbsolute && relative.toString().isNotEmpty() &&
             relative.none { it.toString() in listOf(".", "..") })
-        val enrolledRelative = if (fullBtrfsSnapshot) Path.of("") else relative
+        val enrolledRelative = if (fullSnapshot) Path.of("") else relative
         val state = file.parent.toRealPath().resolve(enrollment.rootId)
         val mounted = if (linux && zfsMount == null) linuxMount(enrollment) else null
         val mount = zfsMount ?: mounted?.target ?: findEnrolledMount(enrollment)
@@ -152,6 +158,13 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
             SnapshotSeriesHead(requireNotNull(zfsGuid), transaction)
         }
         val initialRoot = zfsMount ?: resolveEnrolledRoot(mount, enrolledRelative)
+        val apfsHead = if (enrollment.apfsSnapshotSeries) {
+            val uuid = requireNotNull(enrollment.snapshotUuid)
+            val transaction = requireNotNull(mountedApfsSnapshotTransaction(mount, uuid)) {
+                "APFS snapshot creation transaction is unavailable"
+            }
+            SnapshotSeriesHead(uuid.lowercase().replace("-", ""), transaction)
+        } else null
         val btrfsIdentity = btrfsUuid?.let {
             requireNotNull(mountedLinuxBtrfsSnapshotIdentity(initialRoot, it)) {
                 "Enrolled read-only Btrfs snapshot is unavailable or does not match its UUID"
@@ -165,13 +178,15 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
         require(!state.startsWith(initialRoot) && !Files.isSymbolicLink(state)) {
             "State must be outside the enrolled root"
         }
-        bindSnapshotEnrollment(state, enrollment.snapshotUuid)
+        bindSnapshotEnrollment(state, enrollment.snapshotUuid.takeUnless { enrollment.apfsSnapshotSeries })
+        bindSnapshotEnrollment(state, enrollment.volumeUuid.takeIf { enrollment.apfsSnapshotSeries }, "apfs-series-enrollment")
         bindSnapshotEnrollment(state, btrfsUuid?.toString(), "btrfs-snapshot-enrollment")
         bindSnapshotEnrollment(state, btrfsSourceUuid?.toString(), "btrfs-series-enrollment")
         bindSnapshotEnrollment(state, zfsGuid.takeIf { zfsDatasetGuid == null }, "zfs-snapshot-enrollment")
         bindSnapshotEnrollment(state, zfsDatasetGuid, "zfs-series-enrollment")
         seriesSnapshot?.let { selectSnapshotSeriesHead(state, "btrfs-series", it.selection) }
         zfsHead?.let { selectSnapshotSeriesHead(state, "zfs-series", it) }
+        apfsHead?.let { selectSnapshotSeriesHead(state, "apfs-series", it) }
         val observation = observeRootSummary(
             enrollment.originId, enrollment.rootId, state,
             ObservationLimits(maxSeconds, maxEntries, maxHashBytes),
@@ -197,6 +212,11 @@ class ObserveCommand : CliktCommand(name = "observe", help = "Publish a local ob
                 "Enrolled volume changed during scan"
             }
             val root = resolveEnrolledRoot(mount, enrolledRelative)
+            if (apfsHead != null) {
+                require(readSnapshotSeriesHead(state, "apfs-series") == apfsHead) {
+                    "The selected APFS snapshot changed during the scan"
+                }
+            }
             if (btrfsUuid != null) {
                 require(mountedLinuxBtrfsSnapshotIdentity(root, btrfsUuid) == btrfsIdentity) {
                     "Enrolled Btrfs snapshot changed during scan"

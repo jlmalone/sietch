@@ -1488,6 +1488,23 @@ fun matchesMountedApfsSnapshot(path: Path, expectedUuid: String): Boolean {
     return mountedApfsSnapshot(path, work)?.substringBefore('/')?.equals(expectedUuid, ignoreCase = true) == true
 }
 
+/** Read ordering evidence for an already mounted, explicitly selected APFS snapshot. */
+fun mountedApfsSnapshotTransaction(path: Path, expectedUuid: String): ULong? {
+    val work = ObservationWork(ObservationLimits(seconds = 5, entries = 1, bytesHashed = 0), path)
+    val identity = mountedApfsSnapshot(path, work) ?: return null
+    if (!identity.substringBefore('/').equals(expectedUuid, ignoreCase = true)) return null
+    val mount = darwinSnapshotMount(path) ?: return null
+    if (apfsAttachmentIdentity(mount) != identity.substringAfter('/')) return null
+    val inventory = readDiskutilProperties(work, "apfs", "listSnapshots", "-plist", mount.mountPoint.toString())
+        ?.plistFields() ?: return null
+    val selected = inventory["Snapshots"]?.plistChildren("dict")?.map { it.plistFields() }?.singleOrNull {
+        it["SnapshotUUID"]?.textContent.equals(expectedUuid, ignoreCase = true)
+    } ?: return null
+    val transaction = selected["SnapshotXID"]?.takeIf { it.tagName == "integer" }
+        ?.textContent?.toULongOrNull()?.takeIf { it > 0uL }
+    return transaction.takeIf { darwinSnapshotMount(path) == mount }
+}
+
 private fun mountedApfsSnapshot(path: Path, work: ObservationWork): String? {
     if (!System.getProperty("os.name").startsWith("Mac")) return null
     work.check()

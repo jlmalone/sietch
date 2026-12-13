@@ -100,6 +100,11 @@ Use the filesystem and partition identifiers reported for that mounted
 snapshot. Keep the snapshot catalog separate from the live-volume catalog.
 Sietch stores the binding beside the catalog and rejects a later attempt to
 reuse that root ID for a different snapshot.
+For successive snapshots of one APFS volume, enroll a new `rootId` and set
+`apfsSnapshotSeries` to `true`. Keep the enrolled volume UUID and update the
+selected snapshot UUID and mount path when advancing. Sietch accepts a retry
+or a newer snapshot transaction reported by `diskutil`, and keeps the previous
+catalog until the selected snapshot validates.
 On macOS APFS roots and Linux ext4 or Btrfs roots on x86-64 or arm64, Sietch can save the
 native directory position after each completed listing page. It checks directory
 change evidence around each page and verifies the preceding page on resume.
