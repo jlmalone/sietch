@@ -228,6 +228,8 @@ internal open class TraversalChanged(message: String) : IOException(message)
 internal class DirectoryEvidenceChanged(val relativeDirectory: String) :
     TraversalChanged("Directory membership or ignore evidence changed")
 
+private class UnsupportedObservationEntry : IOException("Unsupported file type")
+
 private class DirectoryBatchEvidenceChanged(val relativeDirectories: List<String>) :
     TraversalChanged("Directory membership or ignore evidence changed")
 
@@ -314,6 +316,8 @@ private data class PublicationEvidence(
                     ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint
                 ) throw DirectoryEvidenceChanged(directory.path)
             } catch (_: NoSuchFileException) {
+                throw DirectoryEvidenceChanged(directory.path)
+            } catch (_: UnsupportedObservationEntry) {
                 throw DirectoryEvidenceChanged(directory.path)
             }
         }
@@ -577,6 +581,8 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         val indicators = try {
             changeIndicators(path, regularOnly = true)
         } catch (_: NoSuchFileException) {
+            throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
+        } catch (_: UnsupportedObservationEntry) {
             throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
         }
         if (indicators.device.toString() != pending.evidence.device) {
@@ -1724,8 +1730,9 @@ private data class ChangeIndicators(val fingerprint: String, val size: Long, val
 /** Reuse requires matching device, inode, ctime, mtime and size at the same relative name. */
 private fun changeIndicators(path: Path, regularOnly: Boolean = false): ChangeIndicators {
     val attrs = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile,isDirectory", NOFOLLOW_LINKS)
-    if (attrs["isRegularFile"] != true && (regularOnly || attrs["isDirectory"] != true))
-        throw IOException("Unsupported file type")
+    if (attrs["isRegularFile"] != true && (regularOnly || attrs["isDirectory"] != true)) {
+        throw UnsupportedObservationEntry()
+    }
     val ctime = attrs["ctime"] as FileTime
     val mtime = attrs["lastModifiedTime"] as FileTime
     val device = attrs["dev"]
