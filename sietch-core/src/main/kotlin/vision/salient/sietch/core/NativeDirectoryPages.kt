@@ -247,6 +247,7 @@ internal class NativeDirectoryPages private constructor(
     private val buffer = Memory(8192)
     private val base = Memory(Long.SIZE_BYTES.toLong())
     private var ntfs3Started = false
+    private var verifiedLinuxPosition: Long? = null
 
     fun btrfsSnapshotIdentity(): BtrfsSnapshotRecord? {
         if (!backend.isBtrfs) return null
@@ -296,6 +297,8 @@ internal class NativeDirectoryPages private constructor(
     }
 
     private fun readRaw(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
+        val sequential = verifiedLinuxPosition == offset
+        verifiedLinuxPosition = null
         if (backend.isNtfs3 && !ntfs3Started && offset != 0L) {
             // The driver tracks a directory version from its initial read at offset zero.
             // Prime the reopened descriptor without consuming catalog entries.
@@ -303,7 +306,7 @@ internal class NativeDirectoryPages private constructor(
             if (primed < 0) throw nativeDirectoryFailure(backend, "Unable to initialize native NTFS3 directory position")
             if (primed != 48L) throw NativeCursorUnavailable("Unexpected initial NTFS3 directory records")
         }
-        if (offset < 0 || seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset) {
+        if (offset < 0 || (!sequential && seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset)) {
             throw NativeCursorUnavailable("Unable to restore native directory position")
         }
         buffer.clear()
@@ -375,6 +378,7 @@ internal class NativeDirectoryPages private constructor(
                 backend.hasDarwinDirectoryHint -> false
                 else -> next <= offset
             }) throw NativeCursorUnavailable("Native directory position did not advance")
+        if (!darwin && rawNext == next) verifiedLinuxPosition = next
         return NativeDirectoryCursor(offset, next, HexFormat.of().formatHex(digest.digest())) to names
     }
 
