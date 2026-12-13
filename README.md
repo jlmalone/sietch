@@ -114,6 +114,12 @@ and boot. After a remount, it starts a new traversal and rehashes files before
 reusing their results.
 [Linux statx mount IDs](https://man7.org/linux/man-pages/man2/statx.2.html)
 
+On read-only macOS NTFS mounts, native paging can use a logical directory
+position after checking that it returns the same page as the driver's tagged
+position. If the positions disagree, the next scan uses the streaming
+fallback. Directory identity and final validation still gate publication.
+[Apple NTFS directory implementation](https://raw.githubusercontent.com/apple-oss-distributions/ntfs/main/kext/ntfs_dir.c)
+
 Linux can checkpoint final validation on Btrfs snapshot roots mounted read-only
 without nested mounts. The kernel must identify a read-only snapshot with a
 stable UUID, tree ID and generation before earlier validation pages can be reused.

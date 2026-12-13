@@ -17,6 +17,7 @@ internal class NativeCursorUnavailable(message: String) : IOException(message)
 internal enum class DirectoryPageBackend(val library: String, val readSymbol: String, val openFlags: Int) {
     // O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW for each supported ABI.
     DARWIN_APFS("System", "__getdirentries64", 0x01100100),
+    DARWIN_NTFS_READ_ONLY("System", "__getdirentries64", 0x01100100),
     LINUX_EXT4_X64("c", "getdents64", 0x000B0000),
     LINUX_EXT4_ARM64("c", "getdents64", 0x0008C000),
     LINUX_BTRFS_X64("c", "getdents64", 0x000B0000),
@@ -25,11 +26,13 @@ internal enum class DirectoryPageBackend(val library: String, val readSymbol: St
     LINUX_EXFAT_ARM64("c", "getdents64", 0x0008C000);
 
     val isBtrfs: Boolean get() = this == LINUX_BTRFS_X64 || this == LINUX_BTRFS_ARM64
+    val isDarwin: Boolean get() = this == DARWIN_APFS || this == DARWIN_NTFS_READ_ONLY
 
     companion object {
         fun forFilesystem(os: String, filesystem: String, architecture: String): DirectoryPageBackend? =
             when {
                 os.startsWith("Mac") && filesystem == "apfs" -> DARWIN_APFS
+                os.startsWith("Mac") && filesystem == "ntfs" -> DARWIN_NTFS_READ_ONLY
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("amd64", "x86_64") -> LINUX_EXT4_X64
                 os == "Linux" && filesystem == "ext4" && architecture in setOf("aarch64", "arm64") -> LINUX_EXT4_ARM64
                 os == "Linux" && filesystem == "btrfs" && architecture in setOf("amd64", "x86_64") -> LINUX_BTRFS_X64
@@ -145,11 +148,34 @@ internal class NativeDirectoryPages private constructor(
     }
 
     fun read(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
+        val page = readRaw(offset) ?: return null
+        if (backend != DirectoryPageBackend.DARWIN_NTFS_READ_ONLY || page.first.next == Long.MAX_VALUE) return page
+        val position = ntfsPosition(page.first.next)
+        if (position <= offset) throw NativeCursorUnavailable("NTFS logical directory position did not advance")
+        if (position != page.first.next) {
+            // The upper bits can encode a transient directory hint. Only
+            // preserve the logical position if both seeks expose the same page.
+            val tagged = readRaw(page.first.next)
+            val logical = readRaw(position)
+            if (tagged?.first?.digest != logical?.first?.digest ||
+                tagged?.first?.next?.let(::ntfsPosition) != logical?.first?.next?.let(::ntfsPosition)
+            ) throw NativeCursorUnavailable("NTFS directory hint cannot be restored safely")
+        }
+        return page.first.copy(next = position) to page.second
+    }
+
+    private fun ntfsPosition(offset: Long): Long {
+        if (offset == Long.MAX_VALUE) return offset
+        if (offset !in 0L..0xffffffffL) throw NativeCursorUnavailable("Unsupported NTFS directory offset")
+        return offset and 0x03ffffffL
+    }
+
+    private fun readRaw(offset: Long): Pair<NativeDirectoryCursor, List<String>>? {
         if (offset < 0 || seek.invokeLong(arrayOf(descriptor, offset, 0)) != offset) {
             throw NativeCursorUnavailable("Unable to restore native directory position")
         }
         buffer.clear()
-        val darwin = backend == DirectoryPageBackend.DARWIN_APFS
+        val darwin = backend.isDarwin
         val payloadLimit = buffer.size() - if (darwin) Int.SIZE_BYTES else 0
         val arguments = if (darwin) arrayOf(descriptor, buffer, buffer.size(), base)
             else arrayOf(descriptor, buffer, buffer.size())
@@ -163,8 +189,11 @@ internal class NativeDirectoryPages private constructor(
             if (!darwin || buffer.getInt(payloadLimit) and 1 != 0) return null
             throw NativeCursorUnavailable("Native directory returned no entries without confirming the end")
         }
-        val next = seek.invokeLong(arrayOf(descriptor, 0L, 1))
-        if (next <= offset) throw NativeCursorUnavailable("Native directory position did not advance")
+        val confirmedNtfsEnd = backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && buffer.getInt(payloadLimit) and 1 != 0
+        val next = if (confirmedNtfsEnd) Long.MAX_VALUE else seek.invokeLong(arrayOf(descriptor, 0L, 1))
+        if (next < 0 || backend != DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && next <= offset) {
+            throw NativeCursorUnavailable("Native directory position did not advance")
+        }
         val names = mutableListOf<String>()
         val digest = MessageDigest.getInstance("SHA-256")
         var position = 0L
@@ -233,7 +262,7 @@ private fun nativeDirectoryFailure(backend: DirectoryPageBackend, message: Strin
     when (val error = Native.getLastError()) {
         1, 13 -> AccessDeniedException(path?.toString(), null, message)
         else -> {
-            val unsupported = if (backend == DirectoryPageBackend.DARWIN_APFS) setOf(22, 45, 78) else setOf(22, 38, 95)
+            val unsupported = if (backend.isDarwin) setOf(22, 45, 78) else setOf(22, 38, 95)
             if (error in unsupported) NativeCursorUnavailable("$message (errno $error)")
             else IOException("$message (errno $error)")
         }

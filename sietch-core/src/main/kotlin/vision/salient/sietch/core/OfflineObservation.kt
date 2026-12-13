@@ -883,14 +883,16 @@ private fun collectObservation(
     require(rootAttributes.isDirectory && rootAttributes.fileKey() != null)
     val device = Files.getAttribute(root, "unix:dev", NOFOLLOW_LINKS)
     val os = System.getProperty("os.name")
-    val filesystem = if (enumeration == null) "" else runCatching { Files.getFileStore(root).type() }.getOrDefault("")
+    val store = if (enumeration == null) null else runCatching { Files.getFileStore(root) }.getOrNull()
+    val filesystem = store?.type().orEmpty()
     val mountScope = if (os == "Linux" && filesystem == "exfat") linuxMountScope(root) else null
     val rootIdentity = "$root/$device/${rootAttributes.fileKey()}" + (mountScope?.let { "/$it" } ?: "")
     val snapshot = if (enumeration == null) null else mountedApfsSnapshot(root, work)
     val btrfsSnapshot = if (enumeration == null) null else mountedBtrfsSnapshot(root, work)
     enumeration?.bindRoot(rootIdentity)
     val pageBackend = if (enumeration == null || enumeration.rejectedNativeCursor(rootIdentity) ||
-        (filesystem == "exfat" && mountScope == null)
+        (filesystem == "exfat" && mountScope == null) ||
+        (os.startsWith("Mac") && filesystem == "ntfs" && store?.isReadOnly != true)
     ) null else {
         DirectoryPageBackend.forFilesystem(os, filesystem, System.getProperty("os.arch"))
     }
@@ -903,7 +905,8 @@ private fun collectObservation(
             else -> "/${pageBackend.name}"
         }
     val epoch = enumeration?.beginTraversal(base, started.toString(), work::check)
-    val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true
+    val useNative = nativeWalk || enumeration?.prefersNative(rootIdentity) == true ||
+        (os.startsWith("Mac") && filesystem == "ntfs")
     val previousFiles by lazy { readPrevious()?.files.orEmpty().associateBy(ObservedFile::relativePath) }
     val indexed = enumeration?.hasPublishedRows(previousIdentity) == true
     val reusePublished = mountScope == null || enumeration?.publishedMountMatches(previousIdentity, mountScope) == true
@@ -1210,6 +1213,7 @@ private fun walkListed(
                 if (saved != null && cursor == saved && it.read(saved.start)?.first != saved) {
                     throw NativeCursorUnavailable("Native directory continuation no longer matches its preceding page")
                 }
+                if (backend == DirectoryPageBackend.DARWIN_NTFS_READ_ONLY && cursor?.next == Long.MAX_VALUE) return true
                 it.read(cursor?.next ?: 0L)
             } ?: return true
             for (name in page.second) walkChild(path.resolve(name), uncached = true)
