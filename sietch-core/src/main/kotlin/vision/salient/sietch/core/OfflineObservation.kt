@@ -1,10 +1,14 @@
 package vision.salient.sietch.core
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 import org.bouncycastle.crypto.digests.SHA256Digest
 import java.io.IOException
+import java.io.FilterOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileVisitResult
@@ -162,6 +166,7 @@ private class ObservationWork(private val limits: ObservationLimits?) {
 fun observeRoot(originId: String, rootId: String, state: Path, resolveRoot: () -> Path): RootObservation =
     observeRoot(originId, rootId, state, null, {}, resolveRoot)
 
+@OptIn(ExperimentalSerializationApi::class)
 fun observeRoot(
     originId: String,
     rootId: String,
@@ -181,12 +186,31 @@ fun observeRoot(
             val enumeration = if (limits == null) null else EnumerationCheckpoint(state.resolve("enumeration-progress.db"))
             enumeration.use {
                 try {
-                    val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null
-                        else Json.decodeFromString<RootObservation>(Files.readString(current))
+                    val previous = if (Files.notExists(current, NOFOLLOW_LINKS)) null else {
+                        Files.newInputStream(current, NOFOLLOW_LINKS).use { Json.decodeFromStream<RootObservation>(it) }
+                    }
+                    work.check()
                     require(previous == null || previous.originId == originId && previous.rootId == rootId)
                     val observation = collectObservation(originId, rootId, previous, resolveRoot, work, checkpoint, enumeration)
                     if (observation != previous) {
-                        replaceObservation(current, Json.encodeToString(RootObservation.serializer(), observation))
+                        replaceObservationFile(current, beforePublish = work::check) { stage ->
+                            Files.newOutputStream(stage).use { file ->
+                                val checked = object : FilterOutputStream(file) {
+                                    override fun write(value: Int) {
+                                        work.check()
+                                        out.write(value)
+                                    }
+
+                                    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                                        work.check()
+                                        out.write(bytes, offset, length)
+                                    }
+                                }
+                                checked.buffered(64 * 1024).use {
+                                    Json.encodeToStream(RootObservation.serializer(), observation, it)
+                                }
+                            }
+                        }
                     }
                     replaceObservation(state.resolve("scan-succeeded"), Instant.now().toString())
                     runCatching { enumeration?.clear() }
@@ -438,10 +462,15 @@ private fun changeIndicators(path: Path): Pair<String, Long> {
 }
 
 private fun replaceObservation(target: Path, contents: String) {
+    replaceObservationFile(target) { stage -> Files.writeString(stage, contents) }
+}
+
+private fun replaceObservationFile(target: Path, beforePublish: () -> Unit = {}, write: (Path) -> Unit) {
     val stage = Files.createTempFile(target.parent, "observation-", ".tmp")
     try {
-        Files.writeString(stage, contents)
+        write(stage)
         FileChannel.open(stage, WRITE).use { it.force(true) }
+        beforePublish()
         Files.move(stage, target, ATOMIC_MOVE, REPLACE_EXISTING)
     } finally {
         Files.deleteIfExists(stage)
