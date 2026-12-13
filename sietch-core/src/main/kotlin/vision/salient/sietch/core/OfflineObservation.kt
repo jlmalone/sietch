@@ -413,7 +413,7 @@ private data class PublicationEvidence(
             return
         }
         val indicators = try {
-            changeIndicators(path, regularOnly = true)
+            changeIndicators(path)
         } catch (_: NoSuchFileException) {
             throw DirectoryEvidenceChanged(parent)
         } catch (_: UnsupportedObservationEntry) {
@@ -461,7 +461,7 @@ private data class PublicationEvidence(
                     scoped.mountId.toString() == mountScope.substringAfterLast('/') &&
                         scoped.device.toString() == device && scoped.fingerprint == directory.fingerprint
                 } else {
-                    changeIndicators(path).fingerprint == directory.fingerprint
+                    changeIndicators(path, directory = true).fingerprint == directory.fingerprint
                 }
                 if (!matched) {
                     throw DirectoryEvidenceChanged(directory.path)
@@ -947,7 +947,11 @@ private fun requireKnownFilesAccountedFor(
                     ?: rejectOmission(
                         lastVerifiedDirectory ?: "", "Listing omitted an existing directory needed to verify prior files",
                     )
-                val metadata = changeIndicators(directory)
+                val metadata = try {
+                    changeIndicators(directory, directory = true)
+                } catch (_: UnsupportedObservationEntry) {
+                    throw DirectoryEvidenceChanged(relativeDirectory)
+                }
                 if (!matchesScopedMount(directory, mountScope) || metadata.device.toString() != pending.evidence.device) {
                     throw TraversalChanged("Nested mount prevents verification of an omitted file")
                 }
@@ -998,7 +1002,7 @@ private fun <T> readValidationProgress(path: Path, serializer: KSerializer<T>, w
 private fun ignoreIndicators(path: Path, scope: String?, directory: String): ChangeIndicators? {
     val indicators = try {
         if (scope == null) {
-            changeIndicators(path, regularOnly = true)
+            changeIndicators(path)
         } else {
             val scoped = linuxScopedMetadata(path, reportPathErrors = true) ?: throw DirectoryEvidenceChanged(directory)
             if (scoped.mountId.toString() != scope.substringAfterLast('/')) throw DirectoryEvidenceChanged(directory)
@@ -1045,7 +1049,7 @@ private fun readIgnoreRuleBytes(
 }
 
 internal fun stagedIdentity(path: Path): String =
-    changeIndicators(path, regularOnly = true).let { "${it.fingerprint}:${it.size}" }
+    changeIndicators(path).let { "${it.fingerprint}:${it.size}" }
 
 private fun renameIdentity(path: Path): String {
     val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -1512,7 +1516,7 @@ private fun collectObservation(
             visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
             if (btrfsSnapshot != null) requireNoBtrfsSnapshotStub(dir)
-            val indicators = changeIndicators(dir)
+            val indicators = changeIndicators(dir, directory = true)
             if (indicators.device != device || !matchesScopedMount(dir, mountScope))
                 throw IOException("Nested mount prevents complete enumeration")
 
@@ -1554,7 +1558,7 @@ private fun collectObservation(
                 checkedVerityFile(file, device.toString(), requireNotNull(mountScope)).let {
                     ChangeIndicators(it.fingerprint, it.size, it.device)
                 }
-            } else changeIndicators(file, regularOnly = true)
+            } else changeIndicators(file)
             if (expected.device != device || !work.requireVerityFiles && !matchesScopedMount(file, mountScope)) {
                 throw IOException("Nested mount prevents complete enumeration")
             }
@@ -1960,8 +1964,10 @@ private fun walkListed(
     }
     fun checkDirectory() {
         try {
-            if (changeIndicators(path).fingerprint != identity) throw DirectoryEvidenceChanged(relative)
+            if (changeIndicators(path, directory = true).fingerprint != identity) throw DirectoryEvidenceChanged(relative)
         } catch (_: NoSuchFileException) {
+            throw DirectoryEvidenceChanged(relative)
+        } catch (_: UnsupportedObservationEntry) {
             throw DirectoryEvidenceChanged(relative)
         }
     }
@@ -2337,10 +2343,12 @@ private fun captureListingFirst(root: Path, scope: String?, state: EnumerationCh
     val request = state.pendingPriorityCapture() ?: return
     val path = publicationPath(root, request.path)
     fun matches(): Boolean = try {
-        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory &&
+        changeIndicators(path, directory = true).fingerprint == request.fingerprint &&
             path.toRealPath() == root.toRealPath().resolve(request.path) &&
-            matchesScopedMount(path, scope) && changeIndicators(path).fingerprint == request.fingerprint
+            matchesScopedMount(path, scope)
     } catch (_: NoSuchFileException) {
+        false
+    } catch (_: UnsupportedObservationEntry) {
         false
     }
     if (!matches() || state.listing(request.path, request.fingerprint)?.use { true } == true) {
@@ -2696,11 +2704,10 @@ private fun hashObservedFile(
 private data class ChangeIndicators(val fingerprint: String, val size: Long, val device: Any?)
 
 /** Reuse requires matching device, inode, ctime, mtime and size at the same relative name. */
-private fun changeIndicators(path: Path, regularOnly: Boolean = false): ChangeIndicators {
-    val attrs = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,isRegularFile,isDirectory", NOFOLLOW_LINKS)
-    if (attrs["isRegularFile"] != true && (regularOnly || attrs["isDirectory"] != true)) {
-        throw UnsupportedObservationEntry()
-    }
+private fun changeIndicators(path: Path, directory: Boolean = false): ChangeIndicators {
+    val type = if (directory) "isDirectory" else "isRegularFile"
+    val attrs = Files.readAttributes(path, "unix:dev,ino,ctime,lastModifiedTime,size,$type", NOFOLLOW_LINKS)
+    if (attrs[type] != true) throw UnsupportedObservationEntry()
     val ctime = attrs["ctime"] as FileTime
     val mtime = attrs["lastModifiedTime"] as FileTime
     val device = attrs["dev"]
