@@ -311,12 +311,15 @@ private data class PublicationEvidence(
         fun validateDirectory(directory: PublicationDirectory) {
             work.check()
             val path = publicationPath(root, directory.path)
-            if (mountScope != null && uniqueLinuxMountId(path)?.toString() != mountScope.substringAfterLast('/')) {
-                throw TraversalChanged("Directory moved outside the enrolled mount")
+            if (!matchesScopedMount(path, mountScope)) {
+                throw DirectoryEvidenceChanged(directory.path)
             }
             try {
+                val ignoreFile = path.resolve(".sietchignore")
+                val actualIgnore = ignoreFingerprint(ignoreFile)
                 if (changeIndicators(path).fingerprint != directory.fingerprint ||
-                    ignoreFingerprint(path.resolve(".sietchignore")) != directory.ignoreFingerprint
+                    actualIgnore != directory.ignoreFingerprint ||
+                    actualIgnore != null && !matchesScopedMount(ignoreFile, mountScope)
                 ) throw DirectoryEvidenceChanged(directory.path)
             } catch (_: NoSuchFileException) {
                 throw DirectoryEvidenceChanged(directory.path)
@@ -578,7 +581,7 @@ private fun validatePendingFiles(pending: PendingPublication, files: Publication
         work.check()
         val path = publicationPath(root, file.path)
         val mountScope = pending.evidence.mountScope
-        if (pending.evidence.zfsSnapshot != null && uniqueLinuxMountId(path)?.toString() != mountScope?.substringAfterLast('/')) {
+        if (!matchesScopedMount(path, mountScope)) {
             throw DirectoryEvidenceChanged(file.path.substringBeforeLast('/', ""))
         }
         val indicators = try {
@@ -1054,13 +1057,14 @@ private fun collectObservation(
             visit(dir, attrs, directory = true)
             if (dir != root && rules.isIgnored(root.relativize(dir), true)) return FileVisitResult.SKIP_SUBTREE
             val indicators = changeIndicators(dir)
-            if (indicators.device != device ||
-                mountScope != null && uniqueLinuxMountId(dir)?.toString() != mountScope.substringAfterLast('/')
-            )
+            if (indicators.device != device || !matchesScopedMount(dir, mountScope))
                 throw IOException("Nested mount prevents complete enumeration")
 
             val ignoreFile = dir.resolve(".sietchignore")
             val before = ignoreIndicators(ignoreFile)
+            if (before != null && !matchesScopedMount(ignoreFile, mountScope)) {
+                throw IOException("Nested mount prevents reading enrolled ignore rules")
+            }
             val evidence = PublicationDirectory(
                 root.relativize(dir).toString(), indicators.fingerprint, before?.let { "${it.fingerprint}:${it.size}" },
             )
@@ -1075,7 +1079,9 @@ private fun collectObservation(
                     throw IOException("Ignore rules changed during scan or exceeded the read limit")
                 }
                 val parsed = SietchIgnore.parse(bytes.inputStream().bufferedReader().use { it.readLines() })
-                if (before != ignoreIndicators(ignoreFile)) throw DirectoryEvidenceChanged(evidence.path)
+                if (before != ignoreIndicators(ignoreFile) || !matchesScopedMount(ignoreFile, mountScope)) {
+                    throw DirectoryEvidenceChanged(evidence.path)
+                }
                 directoryRules[dir] = parsed
                 rules.push(parsed)
             }
@@ -1098,6 +1104,7 @@ private fun collectObservation(
 
             val path = relative.toString()
             val expected = changeIndicators(file, regularOnly = true)
+            if (!matchesScopedMount(file, mountScope)) throw IOException("Nested mount prevents complete enumeration")
             if (expected.device != device) return FileVisitResult.CONTINUE
             val (fingerprint, size) = expected
             val previousFile = if (indexed) enumeration?.publishedRow(path) else previousFiles[path]
@@ -1164,6 +1171,9 @@ private fun collectObservation(
 
 private const val MAX_IGNORE_FILE_BYTES = 1024 * 1024
 private const val MAX_DIRECTORY_LISTING_BYTES = 8 * 1024 * 1024
+
+private fun matchesScopedMount(path: Path, scope: String?): Boolean =
+    scope == null || uniqueLinuxMountId(path)?.toString() == scope.substringAfterLast('/')
 
 private fun linuxMountScope(path: Path): String? {
     if (System.getProperty("os.name") != "Linux") return null
