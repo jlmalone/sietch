@@ -1,5 +1,12 @@
 # Sietch Roadmap
 
+## Darkmesh Suite release priorities
+
+Component versions advance independently. Suite promotion requires a pinned bundle, upgrade and recovery evidence, and installed receipts (DAR-30–DAR-33).
+
+- **Preview.** Reconcile CLI and core versions before CHOAM updates its pin. Qualify catalog migration and rollback on a preserved copy. Check that interrupted scans resume within their configured work budget and publish only complete observations (DAR-15, DAR-26, DAR-31, DAR-32).
+- **After preview.** Verify paged catalog exchange and independently confirmed copy search across both operator views (DAR-6, DAR-17, DAR-23).
+
 > **Sietch** — IPFS content indexing library and CLI. Powers CHOAM's file cataloging.
 
 ---
