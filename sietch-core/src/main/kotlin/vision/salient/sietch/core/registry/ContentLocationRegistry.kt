@@ -16,12 +16,14 @@ import java.time.Instant
 class ContentLocationRegistry(dbPath: Path) {
 
     private val connection: Connection
+    val policies: FilePolicies
 
     init {
         Class.forName("org.sqlite.JDBC")  // Ensure driver loaded
         connection = DriverManager.getConnection("jdbc:sqlite:${dbPath.toAbsolutePath()}")
         connection.createStatement().use { it.execute("PRAGMA journal_mode=WAL") }
         createSchema()
+        policies = FilePolicies(connection)
     }
 
     private fun createSchema() {

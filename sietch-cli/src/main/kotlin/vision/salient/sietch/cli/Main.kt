@@ -19,6 +19,8 @@ fun main(args: Array<String>) {
             PullCommand(),
             ResolveCommand(),
             ListCommand(),
+            PolicyCommand(),
+            PolicyExportCommand(),
             VerifyCommand(),
             CatalogCommand(),
             StatusCommand(),

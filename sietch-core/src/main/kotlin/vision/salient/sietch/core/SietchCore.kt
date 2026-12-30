@@ -1,5 +1,7 @@
 package vision.salient.sietch.core
 
+import vision.salient.sietch.core.registry.FilePolicy
+
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -29,7 +31,12 @@ data class CatalogEntry(
     val path: String,
     val hash: String,
     val size: Long
-)
+) {
+    var policy: FilePolicy = FilePolicy()
+        private set
+    constructor(path: String, hash: String, size: Long, policy: FilePolicy) :
+        this(path, hash, size) { this.policy = policy }
+}
 
 data class SietchCatalog(
     val rootPath: String,
@@ -249,9 +256,9 @@ fun writeCatalog(catalog: SietchCatalog, outputFile: File) {
         writer.println("# Sietch catalog: ${catalog.rootPath}")
         writer.println("# Date: ${catalog.date}")
         writer.println("# Hash: ${catalog.hashAlgorithm}")
-        writer.println("# Format: path\\thash\\tsize")
+        writer.println("# Format: path\\thash\\tsize\\ttier\\tvalue")
         for (entry in catalog.entries) {
-            writer.println("${entry.path}\t${entry.hash}\t${entry.size}")
+            writer.println("${entry.path}\t${entry.hash}\t${entry.size}\t${entry.policy.columns()}")
         }
     }
 }
@@ -281,7 +288,8 @@ fun parseCatalog(catalogFile: File): SietchCatalog {
                 entries.add(CatalogEntry(
                     path = parts[0],
                     hash = parts[1],
-                    size = parts[2].toLongOrNull() ?: 0
+                    size = parts[2].toLongOrNull() ?: 0,
+                    policy = FilePolicy.parse(parts, 3)
                 ))
             }
         }

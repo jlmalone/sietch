@@ -2,6 +2,7 @@ package vision.salient.sietch.core
 
 import vision.salient.sietch.core.ipfs.IpfsClient
 import vision.salient.sietch.core.registry.ContentLocationRegistry
+import vision.salient.sietch.core.registry.FilePolicy
 import java.io.File
 import java.io.PrintWriter
 import java.nio.file.Path
@@ -16,7 +17,12 @@ data class CidCatalogEntry(
     val cid: String,
     val sha256: String,
     val size: Long
-)
+) {
+    var policy: FilePolicy = FilePolicy()
+        private set
+    constructor(path: String, cid: String, sha256: String, size: Long, policy: FilePolicy) :
+        this(path, cid, sha256, size) { this.policy = policy }
+}
 
 /**
  * CID-aware catalog — same structure as SietchCatalog but with CIDs.
@@ -73,7 +79,7 @@ fun indexDirectoryWithCidsStreaming(
         writer.println("# Sietch CID catalog: ${dir.absolutePath}")
         writer.println("# Date: $date")
         writer.println("# Machine: $machineName")
-        writer.println("# Format: path\\tcid\\tsha256\\tsize")
+        writer.println("# Format: path\\tcid\\tsha256\\tsize\\ttier\\tvalue")
 
         // Walk and process each file immediately — no collection into list
         walkTree(dir, excludePatterns, useSietchIgnore) { file ->
@@ -84,7 +90,7 @@ fun indexDirectoryWithCidsStreaming(
                 val cid = ipfsClient.computeCidViaCli(file.toPath(), ipfsBinary)
                 val size = file.length()
 
-                writer.println("$relativePath\t$cid\t$sha256\t$size")
+                writer.println("$relativePath\t$cid\t$sha256\t$size\t${registry.policies.get(sha256).columns()}")
                 writer.flush()
 
                 registry.register(
@@ -151,7 +157,8 @@ suspend fun indexDirectoryWithCids(
                 path = relativePath,
                 cid = cid,
                 sha256 = sha256,
-                size = size
+                size = size,
+                policy = registry.policies.get(sha256)
             ))
 
             registry.register(
@@ -184,9 +191,9 @@ fun writeCidCatalog(catalog: CidCatalog, outputFile: File) {
         writer.println("# Sietch CID catalog: ${catalog.rootPath}")
         writer.println("# Date: ${catalog.date}")
         writer.println("# Machine: ${catalog.machineName}")
-        writer.println("# Format: path\\tcid\\tsha256\\tsize")
+        writer.println("# Format: path\\tcid\\tsha256\\tsize\\ttier\\tvalue")
         for (entry in catalog.entries) {
-            writer.println("${entry.path}\t${entry.cid}\t${entry.sha256}\t${entry.size}")
+            writer.println("${entry.path}\t${entry.cid}\t${entry.sha256}\t${entry.size}\t${entry.policy.columns()}")
         }
     }
 }
@@ -217,7 +224,8 @@ fun parseCidCatalog(catalogFile: File): CidCatalog {
                         path = parts[0],
                         cid = parts[1],
                         sha256 = parts[2],
-                        size = parts[3].toLongOrNull() ?: 0
+                        size = parts[3].toLongOrNull() ?: 0,
+                        policy = FilePolicy.parse(parts, 4)
                     ))
                 }
             }

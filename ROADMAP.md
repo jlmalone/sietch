@@ -23,3 +23,12 @@ The next work qualifies those workflows for a Darkmesh Suite preview.
 Sietch and CHOAM keep independent release versions. Review the
 [composite-build instructions](CONTRIBUTING.md#choam-integration) when
 moving CHOAM's release pin.
+
+## Per-file placement and preservation
+
+Implemented owner SHA-256 policy, optional tier and value columns in both catalog formats,
+and offline annotation via [policy-export](docs/CLI.md#file-placement-and-value).
+Next add provisional snapshot ID plus row identity for files lacking strong hashes.
+Reconcile only after verified hashing. Preserve conflicting owner edits for review.
+Expose current replicas separately from historical sightings, controller health and proof
+of restore. A high-value designation must survive moves and drive loss.

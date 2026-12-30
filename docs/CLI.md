@@ -75,3 +75,26 @@ reconstructs file paths from the catalog and prints fetched, skipped and
 failed counts. An existing file of the recorded size counts as skipped.
 Check the results and verify restored bytes independently before using the
 output as a backup or removing an original.
+
+## File placement and value
+
+Use an owner-controlled registry. A SHA-256 identifies one exact file version across paths and drives.
+Changing its location leaves its value intact. A new edit gets a new identity.
+
+```sh
+sietch policy --db registry.db --sha256 "$SHA256" --tier cold --value precious
+sietch policy --db registry.db --sha256 "$SHA256" --tier hot
+sietch policy --db registry.db --sha256 "$SHA256"
+sietch policy-export --db registry.db --catalog old.txt --output annotated.txt
+```
+
+Omit either field to preserve it. INHERIT uses the drive default. HOT, WARM and COLD
+express preferred placement. UNRATED, REPLACEABLE, IMPORTANT and PRECIOUS describe loss impact.
+The additive file_policy_v1 table survives location removal. Neither a rating nor a catalog
+entry proves availability or creates a replica. No migration assigns importance by filename.
+
+Standard and CID text catalogs append tier and value after size. Older rows default to
+INHERIT and UNRATED. CID indexing looks up the registry during export. Use policy-export to
+refresh existing catalogs offline. It streams a new file, preserves unknown hashes and existing
+ratings when no registry override exists, and never imports external labels into the owner DB.
+Only use the output after successful exit. Keep the original for older strict consumers.
