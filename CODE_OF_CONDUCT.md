@@ -1,10 +1,10 @@
 # Code of conduct
 
-Participation must remain respectful, constructive, and focused on the work.
+Critique the work with specific, constructive feedback. Welcome
+contributors with different backgrounds and levels of experience.
+Protect private information shared while troubleshooting. Harassment,
+intimidation and discrimination are grounds for moderation.
 
-Contributors should welcome different backgrounds and experience levels, critique ideas
-without attacking people, protect private operational data shared during troubleshooting,
-and avoid harassment, intimidation, or discrimination.
-
-Maintainers may edit or remove participation that violates these expectations. Sensitive
-concerns should use the repository's private GitHub security-advisory channel.
+Maintainers may edit or remove participation that violates these
+expectations. Report sensitive concerns through
+[private GitHub reporting](https://github.com/jlmalone/sietch/security/advisories/new).

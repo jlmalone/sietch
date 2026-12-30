@@ -1,12 +1,13 @@
 ## Change
 
-Describe the behavior and compatibility impact.
+Describe the behavior, who it affects and what a reviewer should check.
 
 ## Verification
 
-List the tests and any synthetic manual checks performed.
+List the checks you ran and their results. Note any checks still needed.
 
-## Public-content review
+## Compatibility and privacy
 
-- [ ] No real catalogs, paths, machines, addresses, credentials, or private projects are tracked.
-- [ ] Any `sietch-core` API change is intentional and documented.
+- [ ] Any change to the `sietch-core` API or catalog formats is documented.
+- [ ] Examples and diagnostics use synthetic data. Private paths, catalogs,
+      machine identifiers and credentials stay outside the patch.

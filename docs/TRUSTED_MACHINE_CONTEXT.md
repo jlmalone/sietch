@@ -1,29 +1,17 @@
 # Trusted-machine context
 
-The public repository contains everything required to build and test Sietch. Private
-operator context is optional and must remain outside Git.
+Keep real deployment details out of Git. Use ignored `AI.local.md` for
+machine-specific notes, and keep catalogs, enrollment files and SQLite
+registries with the private runtime data. Store credentials in the
+operator's credential store.
 
-## Context classes
+The public repository and its history must use synthetic examples:
+generic hostnames, documentation addresses and neutral paths. Review
+logs and catalog excerpts for filenames and machine identifiers before
+sharing them.
 
-- `AI.local.md` may describe private topology, operational history, and local integration
-  decisions for trusted agents.
-- Runtime catalogs and SQLite registries are machine data, not project configuration.
-- SSH keys, tokens, passwords, and Keychain values are secrets and must never be placed in
-  an overlay or copied with repository context.
-
-## Propagation
-
-Copy `AI.local.md` only between machines controlled by the same operator, over an
-authenticated encrypted channel such as Tailscale SSH. Review the destination before
-overwriting because each host may have additional local context.
-
-Example:
-
-```bash
-chmod 600 AI.local.md
-nice -n 19 rsync -a --chmod=F600 --rsync-path='nice -n 19 rsync' \
-  AI.local.md "$TRUSTED_HOST:$SIETCH_CHECKOUT/AI.local.md"
-```
-
-Do not propagate registry databases as agent context. Use CHOAM's verified transfer
-operations when a catalog or registry genuinely needs to move.
+Share individual notes only when the operator authorizes a transfer to
+another machine they control. Use an authenticated, encrypted connection,
+review existing destination notes before replacing them, and restrict
+access to the resulting file. Move catalogs or registries through the
+approved data-transfer workflow rather than bundling them with notes.

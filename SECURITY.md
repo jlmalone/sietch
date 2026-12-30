@@ -1,10 +1,13 @@
 # Security policy
 
-Security fixes target the current `master` branch and latest release.
+Report a suspected vulnerability through [private vulnerability reporting on
+GitHub](https://github.com/jlmalone/sietch/security/advisories/new).
+Security fixes target `master` and the latest release.
 
-Report suspected vulnerabilities through this repository's private GitHub
-security-advisory flow. Do not open a public issue for path traversal, arbitrary file
-access, registry corruption, unsafe remote retrieval, or credential exposure.
+Describe the affected version, command, and impact. Use a small synthetic
+example and remove hostnames, account names, paths and original file
+contents from diagnostics. Keep credentials, SSH material, live registry
+databases and private catalogs out of reports.
 
-Remove account names, paths, hostnames, addresses, and catalog content from diagnostics.
-Never attach a live registry database, private catalog, SSH material, or credentials.
+For ordinary setup and operational guidance, see the
+[CLI reference](docs/CLI.md) and [offline catalog runbook](docs/OFFLINE_CATALOG_RUNBOOK.md).

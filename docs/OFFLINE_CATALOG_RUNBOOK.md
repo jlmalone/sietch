@@ -1,41 +1,107 @@
-# Offline catalog rollout
+# Offline catalog runbook
 
-A person at either trusted computer can search for a filename while its peer is disconnected, see all known copies of matching content, and tell when each location was last observed. This is an implementation and acceptance plan. Live coverage and performance are established during rollout.
+Use `observe` when you need a persistent inventory of a particular drive
+or mounted snapshot. Sietch publishes that inventory locally. CHOAM
+handles exchange between approved peers.
 
-## 1. Enroll one root per machine
+## Enroll a root
 
-Inventory mounted volumes, eligible folders, existing catalogs and their original observation dates. Record the actual machine, volume, root mapping and measurements privately. Select one representative folder on each machine. The two machines may exchange filenames and relative paths within those folders subject to exclusions. All other roots default to private. Keep historical catalogs separately identifiable with their original dates.
+Choose the directory to include and a private directory outside it for
+the enrollment JSON and scan state. Generate one UUID for the machine
+(`originId`) and one for the directory enrollment (`rootId`). Save both
+and reuse them on subsequent scans.
 
-Assign a persistent origin and root ID, and bind the root locally to a volume identifier and relative directory. Verify a volume rename and remount resolve the same root. An ambiguous clone, missing identity or moved root requires explicit rebinding. Keep scans inside the enrolled root and volume, including around symlinks and nested mounts. Verify the existing authenticated peer connection and host key in both directions before transfer.
+Example for an ordinary Linux volume. Replace the illustrative identifiers
+and mount with values from the actual machine. Linux `volumeUuid` is its
+filesystem UUID and `partitionUuid` is its PARTUUID. Both aliases must
+resolve to the same device. Use `lsblk -o NAME,UUID,PARTUUID,MOUNTPOINTS`
+to identify them. On macOS use the volume and partition identifiers from
+`diskutil info` for the selected mount.
 
-**Exit evidence.** Two private enrollment records, two unambiguous root resolutions, an inventory of historical coverage, and a successful read-only connection check from each end.
+```json
+{
+  "format": 1,
+  "originId": "2422f268-dc4e-4a21-b620-ae8c498da381",
+  "rootId": "9dfd8751-4955-4ccf-af67-dbb8d101fb20",
+  "volumeUuid": "0baeca2a-c5bc-4d07-9684-a965f8058378",
+  "partitionUuid": "a50c04c6-1094-4521-9c90-9c2badae022a",
+  "mountPath": "/mnt/archive",
+  "relativeRoot": "photos"
+}
+```
 
-## 2. Publish trustworthy local observations
+Set `relativeRoot` to `.` to scan the whole mount. An explicit
+`mountPath` selects a particular attachment when multiple mounts match.
+On Linux, `mountRoot` defaults to `/`. For a mounted Btrfs subvolume,
+use its root field from mountinfo. See [filesystem and snapshot
+options](FILESYSTEMS.md) for immutable roots and snapshot series.
 
-Sietch owns content identity, ignore handling and observation semantics. Enumerate every in-scope name. Hash newly discovered paths regardless of modification time. Reuse an existing content ID only under the documented change-indicator policy. Check identity and change indicators across hashing. Defer unstable files and retain the prior revision if the root cannot be reconciled. A cached hash retains its original byte-verification time.
+Review exclusions before scanning or sharing. The output can contain
+filenames, paths and fingerprints. Keep the enrollment, state and output
+outside Git and outside the scanned root.
 
-Stage the full small-root inventory. Commit a revision only after enumeration succeeds throughout and the final volume and root identity checks pass. A path absent from this completed revision loses its current location. An unreadable subtree, unmounted drive or interrupted scan records a failed attempt and preserves the previous revision. Catalog operations never modify source files.
+## Refresh the inventory
 
-**Exit evidence.** In a local fixture discover an old-dated addition, a modification and a rename. Remove one of two copies and find the survivor. Interrupt a scan and make a subtree unreadable. Verify no false removal, and compare fixture bytes before and after maintenance.
+```sh
+sietch observe ./private-state/photos.json \
+  --max-seconds 120 --max-entries 20000 --max-hash-bytes 2147483648
+```
 
-## 3. Exchange a scoped snapshot
+These flags show the default budgets. Sietch writes state under the
+enrollment file's parent in a directory named for `rootId`. The complete
+catalog is `observation.json` inside that directory. A completed run prints
+the committed revision and file count. Scan counters go to standard error.
 
-CHOAM exports one immutable snapshot per enrolled origin and root with a monotonic revision, observation time, format version and payload digest. Filter before serialization. Authenticate the origin and validate scope, revision, format and digest before activating staged rows in a local transaction. Preserve other origins. Duplicate delivery is harmless. Reject stale revisions and conflicting payloads at the same revision. An explicit scope withdrawal supersedes the old revision, even for the last shared root. A disconnected peer learns the withdrawal on reconnect.
+| Outcome | Action |
+| --- | --- |
+| Committed revision | Read the complete observation from the state directory. |
+| Exit 75 | Run the same enrollment again in the next scan window. Keep the pending state and any previous catalog. |
+| Exit 77 | Restore access to the enrollment, drive or state directory before retrying. |
+| Root missing, ambiguous or changed | Check mount and volume identity. Correct the mapping before retrying. |
 
-**Exit evidence.** Inspect an actual fixture export for excluded names and paths. Interrupt first import and replacement, reconnect, replay old and duplicate snapshots, and withdraw the last root. Check the local index after each step. Retain the last committed view across failures and prevent stale replay from resurrecting a withdrawal.
+Integrations that set `SIETCH_CLASSIFY_DEFERRALS=1` can also receive exit
+79 for a time-limited deferral. If a writable root repeatedly defers
+during final validation, use a longer window that can cover that pass,
+narrow the enrolled scope, or use a supported read-only snapshot.
 
-## 4. Accept offline search on both machines
+A revision replaces the previous catalog after traversal and validation
+complete. Missing paths then disappear from the newest view. Cached
+digests retain the time their bytes were last hashed. For a file move or
+deletion, independently verify the current source and destination bytes.
 
-Server Monitor reads local SQLite with bounded queries. Group by content ID, expand matching groups to show known copies even under other names, and distinguish different bytes sharing a filename. Show origin, drive, path and last observed time. Label historical catalog dates, byte verification, last successful scan and last successful exchange distinctly. Show availability with its check time, including unknown or stale status.
+## Review before enabling exchange
 
-**Pilot exit.** With the peer connection unavailable, search from each machine's Server Monitor for a known file on the other. Record both results and freshness labels privately. Reconnect and verify that a new revision converges. Keep fault injection and synthetic files in local fixtures. Use normal read-only observations of agreed files on real drives.
+1. On an agreed test root, add, modify, rename and remove sample files.
+   Confirm a completed scan represents each change.
+2. Interrupt one scan and confirm the previous catalog is still readable.
+   Resume with the same enrollment and verify the next complete result.
+3. In CHOAM, scope export to approved roots and exclusions. Check both
+   peers can query their last imported view offline and converge after
+   reconnecting. Distinguish last observed, last exchanged and last
+   verified from current availability.
+4. Measure the first scan, an unchanged scan and a small update before
+   scheduling it. Use one bounded maintenance run per host and keep the
+   prior revision available for recovery.
 
-## 5. Bound maintenance and expand coverage
+For CHOAM maintenance, `continuationScanSeconds` has to fit under
+`totalSeconds` after reserving `publishSeconds` and 12 seconds for scan
+exit. Work earlier in the cycle can reduce the effective scan window.
 
-Measure initial, unchanged and small-change runs. Record directories and entries walked, bytes hashed and transferred, index rows changed and elapsed time per root. Measure a bounded read-only walk of a larger representative root before projecting cost. If enumeration dominates unchanged runs, evaluate resumable directory work or filesystem change tracking with periodic reconciliation.
+### Exchange acceptance
 
-CHOAM adds ordered per-origin changes for routine refresh. Commit each batch, its index updates and its cursor atomically. Duplicate batches are harmless. Recover a gap or origin reset through an authenticated scoped snapshot. Set a finite retention window from measured churn. Record successful root coverage once so unchanged files can inherit observation freshness without rewriting each row.
+Use these checks before relying on a peer's catalog for offline lookup.
 
-Route manual refresh and scheduled work through the same operation. Use the existing shared infrastructure scheduler, one active run per machine, low priority, finite runtime, I/O, transfer and retry budgets, and resumable checkpoints. Record the numerical budgets and cadence from pilot measurements before enabling recurrence.
-
-**Rollout exit.** Demonstrate an unchanged run and small change within those budgets, incremental index work proportional to the change, clean job exit, and recovery from a missed batch. Add one agreed root at a time and repeat the checks. If a limit is exceeded or coverage becomes uncertain, pause expansion and scheduling, retain the last good catalog and resume from a validated checkpoint or snapshot. File retrieval, replication policy, quarantine and purge require separate work.
+- Filter before exporting. Import only an authenticated snapshot from
+  the enrolled origin and root, with a supported format and matching
+  digest. Activate the replacement only after validation completes.
+- Try an interrupted import, stale and duplicate revisions, and an
+  explicit withdrawal of the last shared root. Check that the last
+  committed view survives interruption and stale replay cannot restore
+  withdrawn locations.
+- Search by filename from both peers while disconnected. Check that a
+  result can show known copies under different names, and that files
+  sharing a name but containing different bytes remain distinct.
+- For incremental exchange, exercise an interrupted batch and a
+  cursor gap. Recover through an authenticated scoped snapshot. Commit
+  the imported rows and cursor together, and set retention based on
+  measured update volume.

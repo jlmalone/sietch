@@ -1,7 +1,12 @@
-# AI.md
+# Sietch reference index
 
-Optional Sietch reference.
+[AGENTS.md](AGENTS.md) governs work in this repository.
 
-Executable repository instructions are in [`AGENTS.md`](AGENTS.md). Architecture and
-usage are documented in [`README.md`](README.md). Private operator context belongs only
-in ignored `AI.local.md`.
+- [Run the CLI](README.md#make-a-file-catalog)
+- [Find commands and choose a catalog format](docs/CLI.md)
+- [Enroll a root and interpret scan results](docs/OFFLINE_CATALOG_RUNBOOK.md)
+- [Check snapshot and filesystem support](docs/FILESYSTEMS.md)
+- [Build, contribute and update CHOAM](CONTRIBUTING.md)
+
+Store private operator notes in ignored `AI.local.md` under the
+[trusted-machine context rules](docs/TRUSTED_MACHINE_CONTEXT.md).

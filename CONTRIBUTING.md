@@ -1,30 +1,33 @@
-# Contributing
+# Contributing to Sietch
 
-Sietch welcomes focused changes to its content-addressed indexing library and CLI.
+Use JDK 21 and the checked-in Gradle wrapper.
 
-## Development setup
-
-Install JDK 21, clone the repository, and run:
-
-```bash
-./gradlew test
-```
-
-Changes to `sietch-core` must preserve or intentionally version the API consumed by
-CHOAM. Include tests for parsing, hashing, traversal, ignore rules, registry behavior,
-and failure cases affected by the change.
-
-## Privacy
-
-Tests and documentation must use synthetic files, documentation addresses, and neutral
-machine names. Do not commit real catalogs, registry databases, account names, hostnames,
-tailnet addresses, mount labels, or private project names.
-
-Before opening a pull request:
-
-```bash
+```sh
+./gradlew :sietch-cli:installDist
 git diff --check
-./gradlew test
 ```
 
-Explain the behavior change, compatibility impact, and verification in the pull request.
+## Project layout
+
+| Path | Responsibility |
+| --- | --- |
+| [`sietch-core`](sietch-core/) | Directory walks, hashing, ignore rules, bounded observations, Kubo client, location registry and resolver. |
+| [`sietch-cli`](sietch-cli/) | Command parsing and operator output. |
+| [`src/main`](src/main/) | Compatibility entry points for the root Gradle tasks `index` and `inspectDb`. |
+
+Update the [CLI reference](docs/CLI.md) when command behavior changes.
+For Kotlin or build changes, run `./gradlew test`. The repository CI
+runs that command under JDK 21. In the pull request, state what changed,
+what consumers need to know and how you verified it.
+
+Use synthetic files and neutral machine names in all fixtures.
+[Trusted-machine context](docs/TRUSTED_MACHINE_CONTEXT.md) describes where
+to keep real operational details.
+
+## CHOAM integration
+
+CHOAM includes a sibling `../sietch` checkout and consumes
+`vision.salient.sietch:sietch-core`. Preserve its API or coordinate a
+versioned change with CHOAM. CHOAM release builds require a clean Sietch
+checkout at the revision recorded in CHOAM's `SIETCH_RELEASE_REVISION`.
+Verify the pin before producing a CHOAM release.
